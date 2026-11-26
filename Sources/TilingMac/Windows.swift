@@ -1,0 +1,258 @@
+import AppKit
+import ApplicationServices
+import CryptoKit
+import TilingLayout
+
+struct Display {
+    let id: CGDirectDisplayID
+    let persistentID: String
+    let name: String
+    let bounds: CGRect
+    let workArea: CGRect
+
+    static func connected() -> [Display] {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return [] }
+        let top = primary.frame.maxY
+        return screens.compactMap { screen in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            else { return nil }
+            let area = screen.visibleFrame
+            let id = number.uint32Value
+            let persistentID = CGDisplayCreateUUIDFromDisplayID(id).map {
+                CFUUIDCreateString(nil, $0.takeRetainedValue()) as String
+            } ?? "\(CGDisplayVendorNumber(id)):\(CGDisplayModelNumber(id)):\(CGDisplaySerialNumber(id)):\(id)"
+            return Display(
+                id: id,
+                persistentID: persistentID,
+                name: screen.localizedName,
+                bounds: CGDisplayBounds(number.uint32Value),
+                workArea: CGRect(x: area.minX, y: top - area.maxY, width: area.width, height: area.height)
+            )
+        }
+    }
+}
+
+struct ManagedWindow {
+    let id: CGWindowID
+    let app: NSRunningApplication
+    let element: AXUIElement
+    let displayID: CGDirectDisplayID
+    let frame: CGRect
+
+    var appKey: String? {
+        app.bundleIdentifier?.lowercased() ?? app.bundleURL?.path
+    }
+
+    var instanceKey: String {
+        "\(app.processIdentifier):\(app.launchDate?.timeIntervalSince1970 ?? 0):\(id)"
+    }
+
+    func fingerprint() -> String? {
+        for attribute in [kAXDocumentAttribute, kAXTitleAttribute, kAXIdentifierAttribute] {
+            guard let value = element.attribute(attribute) as? String, !value.isEmpty else { continue }
+            let hash = SHA256.hash(data: Data("\(attribute):\(value)".utf8))
+            return Data(hash).base64EncodedString()
+        }
+        return nil
+    }
+
+    func relocated(to display: Display) -> ManagedWindow? {
+        let area = display.workArea
+        var point = CGPoint(x: max(area.minX, area.midX - frame.width / 2),
+                            y: max(area.minY, area.midY - frame.height / 2))
+        guard let value = AXValueCreate(.cgPoint, &point),
+              AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .success
+        else { return nil }
+        let current = element.frame ?? CGRect(origin: point, size: frame.size)
+        guard display.bounds.contains(CGPoint(x: current.midX, y: current.midY)) ||
+                display.bounds.contains(current.origin) else { return nil }
+        return ManagedWindow(id: id, app: app, element: element, displayID: display.id, frame: current)
+    }
+
+    func matches(_ other: ManagedWindow) -> Bool {
+        app.processIdentifier == other.app.processIdentifier
+            && (id == other.id || CFEqual(element, other.element))
+    }
+
+    var exists: Bool {
+        guard !app.isTerminated else { return false }
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value)
+        return result != .invalidUIElement
+    }
+
+    func at(_ frame: CGRect) -> ManagedWindow {
+        ManagedWindow(id: id, app: app, element: element, displayID: displayID, frame: frame)
+    }
+
+    func setOrigin(_ origin: CGPoint) -> Bool {
+        var point = origin
+        guard let value = AXValueCreate(.cgPoint, &point) else { return false }
+        return AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .success
+    }
+
+    func park(on displays: [Display]) -> ParkedWindow? {
+        let original = frame
+        let ordered = displays.filter { $0.id == displayID } + displays.filter { $0.id != displayID }
+        let screens = ordered.map(\.bounds)
+        let corners = WindowParking.corners(for: original.size, of: screens)
+        let workCorners = WindowParking.corners(for: original.size, of: ordered.map(\.workArea))
+            .filter { WindowParking.isHidden(CGRect(origin: $0, size: original.size), on: screens) }
+        for position in corners + workCorners where setOrigin(position) {
+            if let origin = element.origin {
+                let actual = CGRect(origin: origin, size: original.size)
+                guard WindowParking.isHidden(actual, on: screens) else { continue }
+                return ParkedWindow(window: at(original), hiddenFrame: actual)
+            }
+        }
+        _ = setOrigin(original.origin)
+        return nil
+    }
+
+    func focus() {
+        AXUIElementSetAttributeValue(element, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = app.activate(options: [])
+        AXUIElementPerformAction(element, kAXRaiseAction as CFString)
+        AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    }
+
+    func move(to target: CGRect) {
+        guard !frame.isClose(to: target, tolerance: 1) else { return }
+        var position = target.origin
+        var size = target.size
+        guard let axPosition = AXValueCreate(.cgPoint, &position),
+              let axSize = AXValueCreate(.cgSize, &size) else { return }
+
+        // Resizing can constrain the position at the edge of a screen.
+        AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
+        AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axSize)
+        AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
+    }
+}
+
+struct ParkedWindow {
+    let window: ManagedWindow
+    let hiddenFrame: CGRect
+
+    func isStillHidden(_ current: ManagedWindow, on displays: [Display]) -> Bool {
+        WindowParking.isHidden(current.frame, on: displays.map(\.bounds))
+    }
+
+    func restore(on displays: [Display], preferred: String?) -> Bool {
+        guard let display = displays.first(where: { $0.persistentID == preferred })
+            ?? displays.first(where: { $0.bounds.contains(window.frame.origin) })
+            ?? displays.first else { return false }
+        let area = display.workArea
+        let original = window.frame.origin
+        let fitsOrigin = display.bounds.contains(original)
+        let origin = fitsOrigin ? original : CGPoint(
+            x: max(area.minX, area.midX - window.frame.width / 2),
+            y: max(area.minY, area.midY - window.frame.height / 2)
+        )
+        guard window.setOrigin(origin), let actual = window.element.origin else { return false }
+        return !WindowParking.isHidden(CGRect(origin: actual, size: window.frame.size), on: displays.map(\.bounds))
+    }
+}
+
+enum Windows {
+    private struct OnscreenWindow {
+        let id: CGWindowID
+        let pid: pid_t
+        let frame: CGRect
+    }
+
+    static func visible(on displays: [Display], recovering ids: Set<CGWindowID> = []) -> [ManagedWindow]? {
+        let options: CGWindowListOption = ids.isEmpty ? [.optionOnScreenOnly, .excludeDesktopElements] : .excludeDesktopElements
+        guard let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]
+        else { return nil }
+
+        let onscreen: [OnscreenWindow] = info.compactMap { entry in
+            guard (entry[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  let number = entry[kCGWindowNumber as String] as? NSNumber,
+                  ids.isEmpty || ids.contains(number.uint32Value),
+                  let owner = entry[kCGWindowOwnerPID as String] as? NSNumber,
+                  let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
+            return OnscreenWindow(id: number.uint32Value, pid: owner.int32Value, frame: frame)
+        }
+
+        let byPID = Dictionary(grouping: onscreen, by: \.pid)
+        var matched: [CGWindowID: ManagedWindow] = [:]
+        for (pid, windows) in byPID {
+            guard let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
+                  !app.isHidden, pid != ProcessInfo.processInfo.processIdentifier else { continue }
+            let application = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(application, 0.15)
+            guard let elements = application.attribute(kAXWindowsAttribute) as? [AXUIElement] else { continue }
+
+            for element in elements {
+                guard element.attribute(kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+                      element.attribute(kAXMinimizedAttribute) as? Bool != true,
+                      element.attribute("AXFullScreen") as? Bool != true,
+                      let frame = element.frame,
+                      let window = windows.first(where: {
+                          matched[$0.id] == nil && $0.frame.isClose(to: frame, tolerance: 2)
+                      }),
+                      let display = displays.max(by: {
+                          $0.bounds.intersectionArea(with: frame) < $1.bounds.intersectionArea(with: frame)
+                      }), !ids.isEmpty || display.bounds.intersectionArea(with: frame) > 0,
+                      element.isSettable(kAXPositionAttribute), element.isSettable(kAXSizeAttribute)
+                else { continue }
+                matched[window.id] = ManagedWindow(
+                    id: window.id, app: app, element: element, displayID: display.id, frame: frame
+                )
+            }
+        }
+
+        return onscreen.compactMap { matched[$0.id] }
+    }
+
+    static func focused(in windows: [ManagedWindow]) -> ManagedWindow? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 0.15)
+        guard let value = application.attribute(kAXFocusedWindowAttribute),
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return windows.first { $0.app.processIdentifier == app.processIdentifier && CFEqual($0.element, value) }
+    }
+}
+
+private extension AXUIElement {
+    func attribute(_ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(self, name as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    func isSettable(_ name: String) -> Bool {
+        var result = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(self, name as CFString, &result) == .success && result.boolValue
+    }
+
+    var origin: CGPoint? {
+        guard let position = attribute(kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &origin) else { return nil }
+        return origin
+    }
+
+    var frame: CGRect? {
+        guard let origin, let size = attribute(kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var dimensions = CGSize.zero
+        guard AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
+        return CGRect(origin: origin, size: dimensions)
+    }
+}
+
+private extension CGRect {
+    func isClose(to other: CGRect, tolerance: CGFloat) -> Bool {
+        abs(minX - other.minX) <= tolerance && abs(minY - other.minY) <= tolerance
+            && abs(width - other.width) <= tolerance && abs(height - other.height) <= tolerance
+    }
+
+    func intersectionArea(with other: CGRect) -> CGFloat {
+        let overlap = intersection(other)
+        return overlap.isNull ? 0 : overlap.width * overlap.height
+    }
+}

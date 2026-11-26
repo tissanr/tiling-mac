@@ -1,0 +1,869 @@
+import AppKit
+import ApplicationServices
+import OSLog
+import TilingLayout
+import UniformTypeIdentifiers
+
+final class TilingApp: NSObject, NSApplicationDelegate {
+    private struct DisplayState {
+        var order: [CGWindowID] = []
+        var layout = Layout()
+        var workArea = CGRect.null
+    }
+
+    private struct Workspace {
+        var displays: [CGDirectDisplayID: DisplayState] = [:]
+        var parked: [ParkedWindow] = []
+        var lastFocus: ManagedWindow?
+    }
+
+    private var displays: [Display] = []
+    private var windows: [ManagedWindow] = []
+    private var workspaces: [Int: Workspace] = [:]
+    private var session = SavedSession.load()
+    private var activeWorkspace = 1
+    private var lastSavedSession: SavedSession?
+    private var windowRecords: [String: (index: Int, window: ManagedWindow)] = [:]
+    private var pendingMonitors: Set<Int> = []
+    private var checkedForParkedWindows = false
+    private var states: [CGDirectDisplayID: DisplayState] {
+        get { workspaces[activeWorkspace]?.displays ?? [:] }
+        set { workspaces[activeWorkspace, default: Workspace()].displays = newValue }
+    }
+    private var focusAfterSwitch = false
+    private var changingWorkspace = false
+    private var activatedApp: NSRunningApplication?
+    private var returningWindows: [ManagedWindow] = []
+    private var finishReturningBy: TimeInterval = 0
+    private var timer: Timer?
+    private var shortcuts: GlobalShortcuts?
+    private var workspaceItem: NSStatusItem?
+    private struct WorkspaceIndicator: Equatable {
+        let number: Int
+        let active: Bool
+        let occupied: Bool
+    }
+
+    private var indicators: [WorkspaceIndicator] = []
+    private let workspaceFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
+    private let workspaceSpacing = "  "
+    private let menu = NSMenu()
+    private let floatingAppsMenu = NSMenu()
+    private let mirrorMenu = NSMenu()
+    private static let floatingAppsKey = "floatingApps"
+    private static let defaultFloatingApps = [
+        "com.apple.systempreferences": "Systemeinstellungen",
+        "com.sonicwall.sonicwall-mobile-connect": "SonicWall Mobile Connect",
+    ]
+    private var floatingApps = UserDefaults.standard.dictionary(forKey: floatingAppsKey) as? [String: String]
+        ?? defaultFloatingApps
+    private var floatingAppsChanged = false
+    private var workspaceMenuItems: [NSMenuItem] = []
+    private let workspaceShortcutLabel = "⌥⌘1–0 Verschieben · ⌘1–0 Wechseln"
+    private let workspaceHelp = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private var layoutItems: [Shortcut: NSMenuItem] = [:]
+    private let statusLine = NSMenuItem(title: "TilingMac startet …", action: nil, keyEquivalent: "")
+    private let issueLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let retileItem = NSMenuItem(title: "Jetzt neu anordnen", action: #selector(retileAll), keyEquivalent: "")
+    private let pauseItem = NSMenuItem(title: "Tiling pausieren", action: #selector(togglePause), keyEquivalent: "")
+    private let accessItem = NSMenuItem(title: "Freigabeeinstellungen öffnen", action: #selector(openAccessSettings), keyEquivalent: "")
+    private let logger = Logger(subsystem: "local.tilingmac.app", category: "Layout")
+    private var paused = false
+    private var settleUntil: TimeInterval = 0
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if WorkspaceCommand.numbers.contains(session.activeWorkspace) {
+            activeWorkspace = session.activeWorkspace
+        }
+        lastSavedSession = session
+        configureMenu()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(applicationActivated), name: NSWorkspace.didActivateApplicationNotification, object: nil
+        )
+        timer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+        requestAccess()
+        refresh()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        let parked = workspaces.values.flatMap(\.parked)
+        for window in windows + parked.map(\.window) where window.exists {
+            guard let index = windowRecords[window.instanceKey]?.index else { continue }
+            session.windows[index].fingerprint = window.fingerprint() ?? session.windows[index].fingerprint
+        }
+        let connected = Display.connected()
+        for entry in parked where entry.window.exists { _ = restore(entry, on: connected) }
+        saveSession()
+    }
+
+    private func configureMenu() {
+        menu.autoenablesItems = false
+        statusLine.isEnabled = false
+        menu.addItem(statusLine)
+        issueLine.isEnabled = false
+        issueLine.isHidden = true
+        menu.addItem(issueLine)
+        menu.addItem(.separator())
+        for entry in [accessItem, pauseItem, retileItem] {
+            entry.target = self
+            menu.addItem(entry)
+        }
+        let workspaceSubmenu = NSMenu()
+        let workspaceEntry = NSMenuItem(title: "Arbeitsfläche wechseln", action: nil, keyEquivalent: "")
+        workspaceEntry.submenu = workspaceSubmenu
+        for number in WorkspaceCommand.numbers {
+            let entry = NSMenuItem(title: "Arbeitsfläche \(number)", action: #selector(selectWorkspace), keyEquivalent: "")
+            entry.target = self
+            entry.tag = number
+            workspaceSubmenu.addItem(entry)
+            workspaceMenuItems.append(entry)
+        }
+        menu.addItem(workspaceEntry)
+        let floatingEntry = NSMenuItem(title: "Schwebende Apps", action: nil, keyEquivalent: "")
+        floatingEntry.submenu = floatingAppsMenu
+        rebuildFloatingAppsMenu()
+        menu.addItem(floatingEntry)
+        let mirrorEntry = NSMenuItem(title: "Layout auf Monitor spiegeln", action: nil, keyEquivalent: "")
+        mirrorMenu.autoenablesItems = false
+        mirrorEntry.submenu = mirrorMenu
+        menu.addItem(mirrorEntry)
+        menu.addItem(.separator())
+
+        workspaceHelp.title = workspaceShortcutLabel
+        workspaceHelp.isEnabled = false
+        menu.addItem(workspaceHelp)
+        let help = NSMenuItem(title: "Tastenkürzel mit ⌃⌘", action: nil, keyEquivalent: "")
+        help.isEnabled = false
+        menu.addItem(help)
+        for shortcut in Shortcut.allCases {
+            let entry = NSMenuItem(title: shortcut.label, action: #selector(performMenuShortcut), keyEquivalent: "")
+            entry.target = self
+            entry.tag = Int(shortcut.rawValue)
+            menu.addItem(entry)
+            layoutItems[shortcut] = entry
+        }
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "TilingMac beenden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        quit.target = NSApp
+        menu.addItem(quit)
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.autosaveName = "Workspaces"
+        workspaceItem = item
+        guard let button = item.button else { return }
+        button.target = self
+        button.action = #selector(workspaceClicked)
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        renderWorkspaces()
+        let visibilityRestored = "didRestoreWorkspaceMenuBarVisibility"
+        if !UserDefaults.standard.bool(forKey: visibilityRestored) {
+            item.isVisible = true
+            if item.isVisible { UserDefaults.standard.set(true, forKey: visibilityRestored) }
+        }
+        logger.notice("Menüleisteneintrag \(button.title, privacy: .public), eingeblendet: \(item.isVisible, privacy: .public)")
+    }
+
+    private func updateMirrorMenu() {
+        let screens = Display.connected()
+        let counts = Dictionary(grouping: screens, by: \.name)
+        let enabled = AXIsProcessTrusted() && !paused
+        mirrorMenu.removeAllItems()
+        for (index, display) in screens.enumerated() {
+            let name = (counts[display.name]?.count ?? 0) > 1 ? "\(display.name) (\(index + 1))" : display.name
+            let item = NSMenuItem(title: name, action: #selector(mirrorOnMonitor), keyEquivalent: "")
+            item.target = self
+            item.tag = Int(display.id)
+            item.isEnabled = enabled
+            mirrorMenu.addItem(item)
+        }
+    }
+
+    @objc private func mirrorOnMonitor(_ item: NSMenuItem) {
+        performLayout(.mirror, on: CGDirectDisplayID(item.tag))
+    }
+
+    @objc private func workspaceClicked(_ button: NSStatusBarButton) {
+        if let event = NSApp.currentEvent, event.type == .leftMouseUp,
+           !event.modifierFlags.contains(.control), AXIsProcessTrusted(), !paused,
+           let window = button.window {
+            let point = button.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+            let textWidth = button.attributedTitle.size().width
+            let gap = (workspaceSpacing as NSString).size(withAttributes: [.font: workspaceFont]).width
+            let step = ("1" as NSString).size(withAttributes: [.font: workspaceFont]).width + gap
+            let left = button.bounds.midX - textWidth / 2
+            let index = Int(floor((point.x - left + gap / 2) / step))
+            if indicators.indices.contains(index) {
+                switchWorkspace(to: indicators[index].number, movingFocused: false)
+                return
+            }
+        }
+        updateMirrorMenu()
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.isFlipped ? button.bounds.maxY : button.bounds.minY), in: button)
+    }
+
+    @objc private func selectWorkspace(_ item: NSMenuItem) {
+        switchWorkspace(to: item.tag, movingFocused: false)
+    }
+
+    private func rebuildFloatingAppsMenu() {
+        floatingAppsMenu.removeAllItems()
+        floatingAppsMenu.autoenablesItems = false
+        let apps = floatingApps.sorted { $0.value.localizedStandardCompare($1.value) == .orderedAscending }
+        for (bundleID, name) in apps {
+            let entry = NSMenuItem(title: name, action: nil, keyEquivalent: "")
+            let actions = NSMenu()
+            let remove = NSMenuItem(title: "Wieder ins Tiling aufnehmen", action: #selector(removeFloatingApp), keyEquivalent: "")
+            remove.target = self
+            remove.representedObject = bundleID
+            actions.addItem(remove)
+            entry.submenu = actions
+            floatingAppsMenu.addItem(entry)
+        }
+        if !apps.isEmpty { floatingAppsMenu.addItem(.separator()) }
+
+        let add = NSMenuItem(title: "App hinzufügen …", action: #selector(addFloatingApp), keyEquivalent: "")
+        add.target = self
+        floatingAppsMenu.addItem(add)
+        let reset = NSMenuItem(title: "Standardliste wiederherstellen", action: #selector(resetFloatingApps), keyEquivalent: "")
+        reset.target = self
+        reset.isEnabled = floatingApps != Self.defaultFloatingApps
+        floatingAppsMenu.addItem(reset)
+    }
+
+    @objc private func addFloatingApp() {
+        let panel = NSOpenPanel()
+        panel.title = "Schwebende App auswählen"
+        panel.prompt = "Hinzufügen"
+        panel.allowedContentTypes = [.application]
+        panel.canChooseDirectories = false
+        panel.directoryURL = FileManager.default.urls(for: .applicationDirectory, in: .localDomainMask).first
+        if #available(macOS 14, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        panel.begin { [weak self] response in
+            guard let self, response == .OK, let url = panel.url,
+                  let bundleID = Bundle(url: url)?.bundleIdentifier else { return }
+            let name = FileManager.default.displayName(atPath: url.path)
+            self.floatingApps[bundleID.lowercased()] = name
+            self.saveFloatingApps()
+        }
+    }
+
+    @objc private func removeFloatingApp(_ item: NSMenuItem) {
+        guard let bundleID = item.representedObject as? String else { return }
+        floatingApps.removeValue(forKey: bundleID)
+        saveFloatingApps()
+    }
+
+    @objc private func resetFloatingApps() {
+        floatingApps = Self.defaultFloatingApps
+        saveFloatingApps()
+    }
+
+    private func saveFloatingApps() {
+        UserDefaults.standard.set(floatingApps, forKey: Self.floatingAppsKey)
+        rebuildFloatingAppsMenu()
+        floatingAppsChanged = true
+        refresh()
+    }
+
+    private func isFloating(_ window: ManagedWindow) -> Bool {
+        guard let bundleID = window.app.bundleIdentifier else { return false }
+        return floatingApps[bundleID.lowercased()] != nil
+    }
+
+    private func renderWorkspaces() {
+        guard let button = workspaceItem?.button else { return }
+        let visible = WorkspaceCommand.numbers.compactMap { number -> WorkspaceIndicator? in
+            let active = number == activeWorkspace
+            let occupied = active ? !windows.isEmpty : !(workspaces[number]?.parked.isEmpty ?? true)
+            guard (1...3).contains(number) || active || occupied else { return nil }
+            return WorkspaceIndicator(number: number, active: active, occupied: occupied)
+        }
+        if indicators != visible {
+            indicators = visible
+            let numbers = visible.map { String($0.number) }.joined(separator: workspaceSpacing)
+            let title = NSMutableAttributedString(string: numbers, attributes: [.font: workspaceFont])
+            for (index, item) in visible.enumerated() {
+                let range = NSRange(location: index * (1 + workspaceSpacing.utf16.count), length: 1)
+                if item.active {
+                    title.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+                } else if !item.occupied {
+                    title.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: range)
+                }
+            }
+            button.title = numbers
+            button.attributedTitle = title
+        }
+        let label = "Arbeitsfläche \(activeWorkspace) aktiv · \(statusLine.title)"
+        button.setAccessibilityLabel(label)
+        button.toolTip = label
+        for item in workspaceMenuItems { item.state = item.tag == activeWorkspace ? .on : .off }
+    }
+
+    private func requestAccess() {
+        let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        AXIsProcessTrustedWithOptions(prompt)
+    }
+
+    @objc private func openAccessSettings() {
+        requestAccess()
+        if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(settings)
+        }
+    }
+
+    @objc private func togglePause() {
+        paused.toggle()
+        refresh(force: !paused)
+    }
+
+    @objc private func retileAll() {
+        refresh(force: true)
+    }
+
+    @objc private func performMenuShortcut(_ item: NSMenuItem) {
+        guard let shortcut = Shortcut(rawValue: UInt32(item.tag)) else { return }
+        performLayout(shortcut)
+    }
+
+    @objc private func spaceChanged(_ notification: Notification) {
+        settleUntil = ProcessInfo.processInfo.systemUptime + 0.45
+    }
+
+    @objc private func applicationActivated(_ notification: Notification) {
+        guard !changingWorkspace, !focusAfterSwitch, ProcessInfo.processInfo.systemUptime >= settleUntil else { return }
+        activatedApp = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+    }
+
+    private func updateWindows(followActivation: Bool = false) -> Set<CGDirectDisplayID>? {
+        let trusted = AXIsProcessTrusted()
+        accessItem.isHidden = trusted
+        pauseItem.title = paused ? "Tiling fortsetzen" : "Tiling pausieren"
+        pauseItem.isEnabled = trusted
+        retileItem.isEnabled = trusted && !paused
+        updateShortcuts(enabled: trusted && !paused)
+
+        guard trusted else {
+            report("Freigabe für Bedienungshilfen fehlt")
+            return nil
+        }
+        guard !paused else {
+            report("Automatische Anordnung pausiert")
+            return nil
+        }
+
+        guard ProcessInfo.processInfo.systemUptime >= settleUntil else { return nil }
+        let connected = Display.connected()
+        guard !connected.isEmpty else { return nil }
+        if recoverParkedWindows(on: connected) {
+            settleUntil = ProcessInfo.processInfo.systemUptime + 0.2
+            return nil
+        }
+        guard let scanned = Windows.visible(on: connected) else {
+            report("Bildschirme oder Fensterliste gerade nicht verfügbar")
+            return nil
+        }
+        for number in Array(workspaces.keys) {
+            workspaces[number]?.parked.removeAll { $0.window.app.isTerminated }
+        }
+        let onscreen = restorePlacements(for: scanned, on: connected)
+        let activeParked = workspaces[activeWorkspace]?.parked ?? []
+        let manuallyRestored = activeParked.filter { entry in onscreen.contains { $0.matches(entry.window) } }
+        for entry in manuallyRestored { clearParking(for: entry.window) }
+        workspaces[activeWorkspace]?.parked = activeParked.filter { entry in
+            !manuallyRestored.contains { $0.window.matches(entry.window) }
+        }
+        let revealed = onscreen.compactMap { window -> (window: ManagedWindow, workspace: Int)? in
+            guard let owner = WorkspaceCommand.numbers.first(where: { number in
+                number != activeWorkspace && workspaces[number]?.parked.contains { $0.window.matches(window) } == true
+            }) else { return nil }
+            return (window, owner)
+        }
+        let revealedIDs = Set(revealed.map { $0.window.id })
+        let visible = onscreen.filter { !revealedIDs.contains($0.id) }
+        let count = visible.count
+        let label = count > 0 ? "\(count) Fenster erkannt" : "Keine geeigneten Fenster erkannt"
+        displays = connected
+        windows = visible
+        for window in returningWindows {
+            guard let current = visible.first(where: { $0.matches(window) }), window.id != current.id else { continue }
+            for display in Array(states.keys) {
+                guard let index = states[display]?.order.firstIndex(of: window.id) else { continue }
+                states[display]?.order[index] = current.id
+            }
+        }
+        let expired = ProcessInfo.processInfo.systemUptime >= finishReturningBy
+        returningWindows.removeAll { entry in expired || visible.contains { $0.matches(entry) } }
+        let pendingReturnIDs = Set(returningWindows.map(\.id))
+        if !returningWindows.isEmpty { scheduleWorkspaceRefresh() }
+        report(label)
+        renderWorkspaces()
+        states = states.filter { id, _ in connected.contains { $0.id == id } }
+        let groups = Dictionary(grouping: visible, by: \.displayID)
+        var changed: Set<CGDirectDisplayID> = []
+
+        for display in connected {
+            var state = states[display.id] ?? DisplayState(layout: session.layouts[activeWorkspace]?[display.persistentID] ?? Layout())
+            let ids = (groups[display.id] ?? []).map(\.id)
+            let visibleIDs = Set(ids)
+            let priorOrder = Set(state.order)
+            let retained = state.order.filter { visibleIDs.contains($0) || pendingReturnIDs.contains($0) }
+            let additions = (groups[display.id] ?? []).filter { !priorOrder.contains($0.id) }
+            let order = retained + additions.enumerated().sorted { left, right in
+                let a = savedOrder(of: left.element, on: display)
+                let b = savedOrder(of: right.element, on: display)
+                return a == b ? left.offset < right.offset : a < b
+            }.map { $0.element.id }
+            if order != state.order || display.workArea != state.workArea {
+                changed.insert(display.id)
+            }
+            state.order = order
+            state.workArea = display.workArea
+            states[display.id] = state
+        }
+        recordCurrentPlacements()
+        if followActivation && followApplicationActivation(onscreen: onscreen, revealed: revealed) {
+            return nil
+        }
+        return changed
+    }
+
+    private func restorePlacements(for scanned: [ManagedWindow], on connected: [Display]) -> [ManagedWindow] {
+        windowRecords = windowRecords.filter { !$0.value.window.app.isTerminated }
+        let parked = workspaces.flatMap { number, workspace in workspace.parked.map { (number, $0) } }
+        let previouslySeen = Set(session.windows.map(\.instance))
+        let known = scanned.filter { previouslySeen.contains($0.instanceKey) }
+        let new = scanned.filter { !previouslySeen.contains($0.instanceKey) }
+        var visible: [CGWindowID: ManagedWindow] = [:]
+
+        for original in known + new {
+            let key = original.instanceKey
+            if let previous = returningWindows.first(where: { $0.matches(original) }),
+               previous.instanceKey != key,
+               let binding = windowRecords.removeValue(forKey: previous.instanceKey) {
+                windowRecords[key] = (binding.index, original)
+                session.windows[binding.index].instance = key
+            }
+            if let (number, entry) = parked.first(where: { $0.1.window.matches(original) }) {
+                if entry.isStillHidden(original, on: connected) { continue }
+                if original.frame.origin == entry.hiddenFrame.origin,
+                   parkAgain(original, in: number, on: connected) { continue }
+                visible[original.id] = original
+                continue
+            }
+            guard let actual = connected.first(where: { $0.id == original.displayID }),
+                  let app = original.appKey else {
+                visible[original.id] = original
+                continue
+            }
+
+            var window = original
+            let prior = windowRecords[key]
+            let index = prior?.index ?? bind(window, app: app, on: actual)
+            let destination = session.windows[index].placement
+            if prior == nil && destination.workspace != activeWorkspace,
+               WorkspaceCommand.numbers.contains(destination.workspace), let entry = window.park(on: connected) {
+                recordParking(entry)
+                workspaces[destination.workspace, default: Workspace()].parked.append(entry)
+                continue
+            }
+            if !connected.contains(where: { $0.persistentID == destination.monitor }) {
+                pendingMonitors.insert(index)
+            } else if pendingMonitors.contains(index) {
+                if actual.persistentID == destination.monitor {
+                    pendingMonitors.remove(index)
+                } else if let display = connected.first(where: { $0.persistentID == destination.monitor }),
+                          let restored = window.relocated(to: display) {
+                    window = restored
+                    pendingMonitors.remove(index)
+                }
+            }
+            windowRecords[key] = (index, window)
+            visible[window.id] = window
+        }
+        return scanned.compactMap { visible[$0.id] }
+    }
+
+    private func bind(_ window: ManagedWindow, app: String, on display: Display) -> Int {
+        let instance = window.instanceKey
+        let fingerprint = window.fingerprint()
+        let siblings = windowRecords.filter { $0.value.window.appKey == app }
+        for (key, sibling) in siblings where !sibling.window.exists {
+            windowRecords.removeValue(forKey: key)
+        }
+        let claimed = Set(windowRecords.values.map(\.index))
+        let index = session.index(ofApp: app, instance: instance, fingerprint: fingerprint, excluding: claimed)
+            ?? session.windows.count
+        if index == session.windows.count {
+            let hasLiveWindow = windowRecords.values.contains { $0.window.appKey == app }
+            let placement = (!hasLiveWindow ? session.apps[app] : nil)
+                ?? SavedSession.Placement(workspace: activeWorkspace, monitor: display.persistentID, order: Int.max)
+            session.windows.append(.init(app: app, instance: instance, fingerprint: fingerprint, placement: placement))
+        } else {
+            session.windows[index].instance = instance
+            session.windows[index].fingerprint = fingerprint ?? session.windows[index].fingerprint
+            session.windows[index].hidden = nil
+        }
+        windowRecords[instance] = (index, window)
+        pendingMonitors.insert(index)
+        return index
+    }
+
+    private func savedOrder(of window: ManagedWindow, on display: Display) -> Int {
+        guard let index = windowRecords[window.instanceKey]?.index else { return Int.max }
+        let placement = session.windows[index].placement
+        return placement.workspace == activeWorkspace && placement.monitor == display.persistentID ? placement.order : Int.max
+    }
+
+    private func recordCurrentPlacements() {
+        let byID = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0) })
+        for display in displays {
+            guard let state = states[display.id] else { continue }
+            for (order, id) in state.order.enumerated() {
+                guard let window = byID[id], let index = windowRecords[window.instanceKey]?.index else { continue }
+                let monitor = pendingMonitors.contains(index) ? session.windows[index].placement.monitor : display.persistentID
+                let rank = pendingMonitors.contains(index) ? session.windows[index].placement.order : order
+                session.windows[index].placement = .init(workspace: activeWorkspace, monitor: monitor, order: rank)
+            }
+        }
+        var recorded: Set<String> = []
+        for window in windows {
+            guard let app = window.appKey, let index = windowRecords[window.instanceKey]?.index,
+                  recorded.insert(app).inserted else { continue }
+            session.apps[app] = session.windows[index].placement
+        }
+        saveSession()
+    }
+
+    private func saveSession() {
+        session.activeWorkspace = activeWorkspace
+        guard session != lastSavedSession else { return }
+        do {
+            try session.save()
+            lastSavedSession = session
+        } catch {
+            logger.error("Arbeitsflächen konnten nicht gespeichert werden: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func recordParking(_ entry: ParkedWindow) {
+        guard let index = windowRecords[entry.window.instanceKey]?.index else { return }
+        session.windows[index].hidden = .init(original: entry.window.frame, parked: entry.hiddenFrame)
+    }
+
+    private func clearParking(for window: ManagedWindow) {
+        guard let index = windowRecords[window.instanceKey]?.index else { return }
+        session.windows[index].hidden = nil
+    }
+
+    private func restore(_ entry: ParkedWindow, on connected: [Display]) -> Bool {
+        let index = windowRecords[entry.window.instanceKey]?.index
+        let preferred = index.map { session.windows[$0].placement.monitor }
+        guard entry.restore(on: connected, preferred: preferred) else { return false }
+        clearParking(for: entry.window)
+        return true
+    }
+
+    private func recoverParkedWindows(on connected: [Display]) -> Bool {
+        guard !checkedForParkedWindows else { return false }
+        let saved = session.windows.indices.filter { session.windows[$0].hidden != nil }
+        let ids = Set(saved.compactMap { session.windows[$0].instance.split(separator: ":").last.flatMap { CGWindowID($0) } })
+        guard !ids.isEmpty else {
+            checkedForParkedWindows = true
+            return false
+        }
+        guard let recovered = Windows.visible(on: connected, recovering: ids) else { return false }
+        checkedForParkedWindows = true
+        var moved = false
+        for window in recovered {
+            guard let index = saved.first(where: { session.windows[$0].instance == window.instanceKey }),
+                  let hidden = session.windows[index].hidden else { continue }
+            let entry = ParkedWindow(window: window.at(hidden.original), hiddenFrame: hidden.parked)
+            if window.frame.origin == hidden.parked.origin || entry.isStillHidden(window, on: connected) {
+                guard entry.restore(on: connected, preferred: session.windows[index].placement.monitor) else { continue }
+                moved = true
+            }
+            session.windows[index].hidden = nil
+        }
+        saveSession()
+        return moved
+    }
+
+    @discardableResult
+    private func parkAgain(_ window: ManagedWindow, in number: Int, on connected: [Display]) -> Bool {
+        guard let index = workspaces[number]?.parked.firstIndex(where: { $0.window.matches(window) }),
+              let old = workspaces[number]?.parked[index],
+              let entry = window.park(on: connected) else { return false }
+        let parked = ParkedWindow(window: old.window, hiddenFrame: entry.hiddenFrame)
+        workspaces[number]?.parked[index] = parked
+        recordParking(parked)
+        return true
+    }
+
+    private func followApplicationActivation(
+        onscreen: [ManagedWindow], revealed: [(window: ManagedWindow, workspace: Int)]
+    ) -> Bool {
+        let app = activatedApp
+        activatedApp = nil
+        guard !focusAfterSwitch else { return false }
+
+        if !revealed.isEmpty {
+            let focused = Windows.focused(in: onscreen)
+            let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if let destination = revealed.first(where: { $0.window.id == focused?.id })
+                ?? revealed.first(where: { $0.window.app.processIdentifier == frontmost }) {
+                let alreadyVisible = revealed.filter { $0.workspace == destination.workspace }.map(\.window)
+                for entry in revealed where entry.workspace != destination.workspace {
+                    parkAgain(entry.window, in: entry.workspace, on: displays)
+                }
+                return changeWorkspace(to: destination.workspace, moving: nil,
+                                       focusing: destination.window, alreadyVisible: alreadyVisible)
+            }
+            // An app can restore several windows at once, including windows on other workspaces.
+            for entry in revealed { parkAgain(entry.window, in: entry.workspace, on: displays) }
+            saveSession()
+        }
+
+        guard let app, NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return false }
+        let candidates = WorkspaceCommand.numbers.filter { $0 != activeWorkspace }
+        let parked = candidates.flatMap { number in
+            (workspaces[number]?.parked ?? []).map { (workspace: number, window: $0.window) }
+        }.filter { $0.window.app.processIdentifier == app.processIdentifier && $0.window.exists }
+        if let focused = Windows.focused(in: parked.map(\.window)),
+           let destination = parked.first(where: { $0.window.matches(focused) }) {
+            return changeWorkspace(to: destination.workspace, moving: nil, focusing: focused)
+        }
+        guard !windows.contains(where: { $0.app.processIdentifier == app.processIdentifier }) else { return false }
+        let matches = candidates.compactMap { number -> (workspace: Int, window: ManagedWindow)? in
+            guard let workspace = workspaces[number] else { return nil }
+            let owned = parked.filter { $0.workspace == number }.map(\.window)
+            guard let window = owned.first(where: { candidate in
+                workspace.lastFocus.map { $0.matches(candidate) } ?? false
+            }) ?? owned.first else { return nil }
+            return (number, window)
+        }
+        guard let destination = matches.first(where: { match in
+            workspaces[match.workspace]?.lastFocus?.matches(match.window) == true
+        }) ?? matches.first else { return false }
+        return changeWorkspace(to: destination.workspace, moving: nil, focusing: destination.window)
+    }
+
+    private func updateShortcuts(enabled: Bool) {
+        if !enabled {
+            shortcuts = nil
+            return
+        }
+        guard shortcuts == nil else { return }
+        let registration = GlobalShortcuts { [weak self] command in self?.perform(command) }
+        shortcuts = registration
+        for (shortcut, item) in layoutItems {
+            let unavailable = registration.unavailable.contains(.layout(shortcut))
+            item.title = shortcut.label + (unavailable ? " (Kürzel nicht verfügbar)" : "")
+        }
+        let moves = WorkspaceCommand.numbers.filter { registration.unavailable.contains(.workspace(.move($0))) }
+        let activations = WorkspaceCommand.numbers.filter { registration.unavailable.contains(.workspace(.activate($0))) }
+        workspaceHelp.title = workspaceShortcutLabel
+        if !moves.isEmpty { workspaceHelp.title += " · ⌥⌘ belegt: " + moves.map(String.init).joined(separator: ", ") }
+        if !activations.isEmpty { workspaceHelp.title += " · ⌘ belegt: " + activations.map(String.init).joined(separator: ", ") }
+    }
+
+    private func report(_ message: String) {
+        guard statusLine.title != message else { return }
+        statusLine.title = message
+        logger.notice("\(message, privacy: .public)")
+        renderWorkspaces()
+    }
+
+    private func refresh(force: Bool = false) {
+        guard let changed = updateWindows(followActivation: true) else { return }
+        apply(force || focusAfterSwitch || floatingAppsChanged ? Set(displays.map(\.id)) : changed)
+        floatingAppsChanged = false
+        if focusAfterSwitch {
+            let last = workspaces[activeWorkspace]?.lastFocus
+            let focused = last.flatMap { window in windows.first { $0.matches(window) } }
+            if focused != nil || returningWindows.isEmpty {
+                focusAfterSwitch = false
+                (focused ?? windows.first)?.focus()
+            }
+        }
+    }
+
+    private func apply(_ displayIDs: Set<CGDirectDisplayID>) {
+        let byID = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0) })
+        for id in displayIDs {
+            guard let state = states[id] else { continue }
+            let tiled = state.order.compactMap { byID[$0] }.filter { !isFloating($0) }
+            let frames = state.layout.frames(count: tiled.count, in: state.workArea)
+            for (window, frame) in zip(tiled, frames) {
+                window.move(to: frame)
+            }
+        }
+    }
+
+    private func perform(_ command: Command) {
+        switch command {
+        case .layout(let shortcut): performLayout(shortcut)
+        case .workspace(.activate(let number)): switchWorkspace(to: number, movingFocused: false)
+        case .workspace(.move(let number)): switchWorkspace(to: number, movingFocused: true)
+        }
+    }
+
+    private func switchWorkspace(to number: Int, movingFocused: Bool) {
+        guard let changed = updateWindows() else { return }
+        if number == activeWorkspace {
+            apply(changed)
+            if !movingFocused, workspaces[number]?.parked.isEmpty == false {
+                restoreWorkspace(number)
+            }
+            return
+        }
+
+        let moving = movingFocused ? Windows.focused(in: windows) : nil
+        if movingFocused && moving == nil {
+            reportIssue("Kein verwaltetes Fenster fokussiert")
+            apply(changed)
+            return
+        }
+        if !changeWorkspace(to: number, moving: moving, focusing: moving) {
+            apply(changed)
+        }
+    }
+
+    private func changeWorkspace(
+        to number: Int, moving: ManagedWindow?, focusing target: ManagedWindow?, alreadyVisible: [ManagedWindow] = []
+    ) -> Bool {
+        let started = ProcessInfo.processInfo.systemUptime
+        let outgoing = windows.filter { $0.id != moving?.id }
+        let focused = Windows.focused(in: outgoing)
+        changingWorkspace = true
+        defer { changingWorkspace = false }
+        activatedApp = nil
+        var parked: [ParkedWindow] = []
+        for window in outgoing {
+            guard let entry = window.park(on: displays) else {
+                let stillParked = parked.filter { !restore($0, on: displays) }
+                workspaces[activeWorkspace, default: Workspace()].parked += stillParked
+                saveSession()
+                reportIssue("Ein Fenster ließ sich nicht ausblenden. Arbeitsfläche bleibt aktiv.")
+                return false
+            }
+            recordParking(entry)
+            parked.append(entry)
+        }
+
+        workspaces[activeWorkspace, default: Workspace()].parked += parked
+        workspaces[activeWorkspace]?.lastFocus = focused ?? outgoing.first
+        if let moving {
+            states[moving.displayID]?.order.removeAll { $0 == moving.id }
+            let display = displays.first { $0.id == moving.displayID }
+            let layout = display.flatMap { session.layouts[number]?[$0.persistentID] } ?? Layout()
+            workspaces[number, default: Workspace()].displays[moving.displayID, default: DisplayState(layout: layout)].order.append(moving.id)
+            if let index = windowRecords[moving.instanceKey]?.index {
+                session.windows[index].placement.workspace = number
+                session.windows[index].placement.order = Int.max
+                if let app = moving.appKey { session.apps[app] = session.windows[index].placement }
+            }
+        }
+        if let target { workspaces[number, default: Workspace()].lastFocus = target }
+
+        activeWorkspace = number
+        saveSession()
+        windows = alreadyVisible + (moving.map { [$0] } ?? [])
+        restoreWorkspace(number, alreadyVisible: alreadyVisible)
+        let milliseconds = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+        logger.notice("Arbeitsfläche \(number, privacy: .public) aktiv, \(parked.count, privacy: .public) Fenster in \(milliseconds, privacy: .public) ms geparkt")
+        renderWorkspaces()
+        return true
+    }
+
+    private func restoreWorkspace(_ number: Int, alreadyVisible: [ManagedWindow] = []) {
+        let parked = workspaces[number]?.parked ?? []
+        var failed: [ParkedWindow] = []
+        for entry in parked where entry.window.exists {
+            if alreadyVisible.contains(where: { $0.matches(entry.window) }) || restore(entry, on: displays) {
+                clearParking(for: entry.window)
+                returningWindows.append(entry.window)
+            } else {
+                failed.append(entry)
+            }
+        }
+        workspaces[number, default: Workspace()].parked = failed
+        saveSession()
+        reportIssue(failed.isEmpty ? nil : "Fenster ließ sich nicht einblenden. Erneut auf die Zahl klicken.")
+        focusAfterSwitch = true
+        finishReturningBy = ProcessInfo.processInfo.systemUptime + 0.35
+        settleUntil = ProcessInfo.processInfo.systemUptime + 0.06
+        scheduleWorkspaceRefresh()
+    }
+
+    private func scheduleWorkspaceRefresh() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in self?.refresh() }
+    }
+
+    private func reportIssue(_ issue: String?) {
+        issueLine.title = issue ?? ""
+        issueLine.isHidden = issue == nil
+        if let issue { logger.error("\(issue, privacy: .public)") }
+    }
+
+    private func performLayout(_ shortcut: Shortcut, on displayID: CGDirectDisplayID? = nil) {
+        guard var changed = updateWindows() else { return }
+        defer { apply(changed) }
+        let focused = Windows.focused(in: windows)
+        let pointer = CGEvent(source: nil)?.location
+        let pointerDisplay = displays.first { display in pointer.map { display.bounds.contains($0) } ?? false }
+        guard let id = displayID ?? focused?.displayID ?? pointerDisplay?.id ?? displays.first?.id,
+              var state = states[id] else { return }
+        let floating = Set(windows.filter { isFloating($0) }.map(\.id))
+
+        switch shortcut {
+        case .next, .previous:
+            guard !state.order.isEmpty else { return }
+            let current = focused.flatMap { state.order.firstIndex(of: $0.id) }
+            let offset = shortcut == .next ? 1 : -1
+            let start = current ?? (shortcut == .next ? -1 : 0)
+            let target = (start + offset + state.order.count) % state.order.count
+            windows.first { $0.id == state.order[target] }?.focus()
+            return
+        case .promote:
+            guard let focused, !floating.contains(focused.id),
+                  let index = state.order.firstIndex(of: focused.id),
+                  let main = state.order.firstIndex(where: { !floating.contains($0) }),
+                  index != main else { return }
+            state.order.remove(at: index)
+            state.order.insert(focused.id, at: main)
+        case .swap:
+            let tiled = state.order.indices.filter { !floating.contains(state.order[$0]) }
+            guard tiled.count >= 2 else { return }
+            state.order.swapAt(tiled[0], tiled[1])
+        case .shrink:
+            state.layout.adjustMain(by: -5)
+        case .grow:
+            state.layout.adjustMain(by: 5)
+        case .rotate:
+            state.layout.rotate()
+        case .mirror:
+            state.layout.mirror()
+        }
+        states[id] = state
+        changed.insert(id)
+        if let display = displays.first(where: { $0.id == id }) {
+            session.layouts[activeWorkspace, default: [:]][display.persistentID] = state.layout
+        }
+        recordCurrentPlacements()
+    }
+}
+
+let app = NSApplication.shared
+let delegate = TilingApp()
+app.setActivationPolicy(.accessory)
+app.delegate = delegate
+app.run()

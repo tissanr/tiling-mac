@@ -37,6 +37,8 @@ make app
 open .build/TilingMac.app
 ```
 
+Alternativ kopiert `make install` die App nach `~/Applications` (anderer Ort über `make install INSTALL_DIR=…`). Danach nur noch diese Kopie starten. Weil sich der Pfad ändert, muss die Freigabe für die Bedienungshilfen einmal neu erteilt werden.
+
 Beim ersten Start **TilingMac** unter **Systemeinstellungen → Datenschutz & Sicherheit** für die Bedienungshilfen freigeben. In macOS 27 liegt der Schalter unter **Gerätesteuerung und Datenzugriff**. Das Menü von TilingMac bietet den direkten Einstieg **Freigabeeinstellungen öffnen**. Falls die Zahlenleiste fehlt, unter **Systemeinstellungen → Menüleiste** prüfen, ob TilingMac eingeblendet ist.
 
 Ein **Linksklick** auf eine Zahl wechselt die Arbeitsfläche. Ein **Rechtsklick** öffnet das Menü mit dem Status, der Monitorauswahl zum Spiegeln, den **Schwebenden Apps** und **Tiling pausieren**. Im pausierten Zustand gibt TilingMac seine globalen Kürzel frei und holt die Fenster aller Arbeitsflächen zurück auf den Bildschirm. Beim Fortsetzen werden sie wieder ihren Arbeitsflächen zugeordnet.

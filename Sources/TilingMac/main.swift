@@ -25,7 +25,14 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private var lastSavedSession: SavedSession?
     private var windowRecords: [String: (index: Int, window: ManagedWindow)] = [:]
     private var pendingMonitors: Set<Int> = []
+    private var monitorAttempts: [Int: Int] = [:]
+    private static let monitorAttemptLimit = 3
+    private var lastScan: Set<String> = []
     private var checkedForParkedWindows = false
+    private var parkedRecoveryAttempts = 0
+    private static let parkedRecoveryLimit = 5
+    private var activeRestoreRetries = 0
+    private var nextActiveRestore: TimeInterval = 0
     private var states: [CGDirectDisplayID: DisplayState] {
         get { workspaces[activeWorkspace]?.displays ?? [:] }
         set { workspaces[activeWorkspace, default: Workspace()].displays = newValue }
@@ -96,9 +103,22 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             guard let index = windowRecords[window.instanceKey]?.index else { continue }
             session.windows[index].fingerprint = window.fingerprint() ?? session.windows[index].fingerprint
         }
-        let connected = Display.connected()
-        for entry in parked where entry.window.exists { _ = restore(entry, on: connected) }
+        restoreAllParkedWindows(on: Display.connected())
+    }
+
+    /// Brings back the parked windows of every workspace. Windows that cannot be moved stay parked.
+    @discardableResult
+    private func restoreAllParkedWindows(on connected: [Display]) -> Int {
+        var failed = 0
+        for number in Array(workspaces.keys) {
+            let remaining = (workspaces[number]?.parked ?? []).filter { entry in
+                entry.window.exists && !restore(entry, on: connected)
+            }
+            failed += remaining.count
+            workspaces[number]?.parked = remaining
+        }
         saveSession()
+        return failed
     }
 
     private func configureMenu() {
@@ -322,6 +342,12 @@ final class TilingApp: NSObject, NSApplicationDelegate {
 
     @objc private func togglePause() {
         paused.toggle()
+        if paused {
+            // Workspaces cannot be switched while paused, so every window has to be reachable.
+            // On resume, windows that belong to another workspace are parked again.
+            let failed = restoreAllParkedWindows(on: Display.connected())
+            reportIssue(failed > 0 ? "\(failed) Fenster ließen sich nicht einblenden." : nil)
+        }
         refresh(force: !paused)
     }
 
@@ -438,10 +464,13 @@ final class TilingApp: NSObject, NSApplicationDelegate {
 
     private func restorePlacements(for scanned: [ManagedWindow], on connected: [Display]) -> [ManagedWindow] {
         windowRecords = windowRecords.filter { !$0.value.window.app.isTerminated }
+        pruneSession(scanned: scanned)
         let parked = workspaces.flatMap { number, workspace in workspace.parked.map { (number, $0) } }
         let previouslySeen = Set(session.windows.map(\.instance))
         let known = scanned.filter { previouslySeen.contains($0.instanceKey) }
         let new = scanned.filter { !previouslySeen.contains($0.instanceKey) }
+        let previousScan = lastScan
+        lastScan = Set(scanned.map(\.instanceKey))
         var visible: [CGWindowID: ManagedWindow] = [:]
 
         for original in known + new {
@@ -469,7 +498,10 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             let prior = windowRecords[key]
             let index = prior?.index ?? bind(window, app: app, on: actual)
             let destination = session.windows[index].placement
-            if prior == nil && destination.workspace != activeWorkspace,
+            // Windows of hidden apps and minimized windows miss workspace switches.
+            // When they show up again, they go back to their own workspace.
+            let reappeared = prior != nil && !previousScan.contains(key)
+            if prior == nil || reappeared, destination.workspace != activeWorkspace,
                WorkspaceCommand.numbers.contains(destination.workspace), let entry = window.park(on: connected) {
                 recordParking(entry)
                 workspaces[destination.workspace, default: Workspace()].parked.append(entry)
@@ -480,10 +512,21 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             } else if pendingMonitors.contains(index) {
                 if actual.persistentID == destination.monitor {
                     pendingMonitors.remove(index)
-                } else if let display = connected.first(where: { $0.persistentID == destination.monitor }),
-                          let restored = window.relocated(to: display) {
-                    window = restored
-                    pendingMonitors.remove(index)
+                    monitorAttempts[index] = nil
+                } else if let display = connected.first(where: { $0.persistentID == destination.monitor }) {
+                    if let restored = window.relocated(to: display) {
+                        window = restored
+                        pendingMonitors.remove(index)
+                        monitorAttempts[index] = nil
+                    } else {
+                        monitorAttempts[index, default: 0] += 1
+                        if monitorAttempts[index, default: 0] >= Self.monitorAttemptLimit {
+                            // Give up so the window stays where the app allows it and can be dragged away.
+                            pendingMonitors.remove(index)
+                            monitorAttempts[index] = nil
+                            logger.notice("Fenster ließ sich nicht auf seinen gespeicherten Monitor verschieben")
+                        }
+                    }
                 }
             }
             windowRecords[key] = (index, window)
@@ -495,10 +538,6 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private func bind(_ window: ManagedWindow, app: String, on display: Display) -> Int {
         let instance = window.instanceKey
         let fingerprint = window.fingerprint()
-        let siblings = windowRecords.filter { $0.value.window.appKey == app }
-        for (key, sibling) in siblings where !sibling.window.exists {
-            windowRecords.removeValue(forKey: key)
-        }
         let claimed = Set(windowRecords.values.map(\.index))
         let index = session.index(ofApp: app, instance: instance, fingerprint: fingerprint, excluding: claimed)
             ?? session.windows.count
@@ -515,6 +554,27 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         windowRecords[instance] = (index, window)
         pendingMonitors.insert(index)
         return index
+    }
+
+    /// Forgets windows that were closed and caps the entries kept for windows that are not open.
+    private func pruneSession(scanned: [ManagedWindow]) {
+        let seen = Set(scanned.map(\.instanceKey))
+        let parked = Set(workspaces.values.flatMap(\.parked).map(\.window.instanceKey))
+        let returning = Set(returningWindows.map(\.instanceKey))
+        var closed: Set<Int> = []
+        for (key, record) in windowRecords
+        where !seen.contains(key) && !parked.contains(key) && !returning.contains(key) && !record.window.exists {
+            windowRecords.removeValue(forKey: key)
+            closed.insert(record.index)
+        }
+        let live = Set(windowRecords.values.map(\.index))
+            .union(session.windows.indices.filter { seen.contains(session.windows[$0].instance) })
+        guard let mapping = session.prune(closed: closed, live: live) else { return }
+        windowRecords = windowRecords.compactMapValues { record in mapping[record.index].map { ($0, record.window) } }
+        pendingMonitors = Set(pendingMonitors.compactMap { mapping[$0] })
+        monitorAttempts = Dictionary(uniqueKeysWithValues: monitorAttempts.compactMap { index, count in
+            mapping[index].map { ($0, count) }
+        })
     }
 
     private func savedOrder(of window: ManagedWindow, on display: Display) -> Int {
@@ -581,20 +641,42 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             return false
         }
         guard let recovered = Windows.visible(on: connected, recovering: ids) else { return false }
-        checkedForParkedWindows = true
+        parkedRecoveryAttempts += 1
+        let lastAttempt = parkedRecoveryAttempts >= Self.parkedRecoveryLimit
         var moved = false
+        var retry = false
+        var stuck = 0
+        var found: Set<Int> = []
         for window in recovered {
             guard let index = saved.first(where: { session.windows[$0].instance == window.instanceKey }),
                   let hidden = session.windows[index].hidden else { continue }
+            found.insert(index)
             let entry = ParkedWindow(window: window.at(hidden.original), hiddenFrame: hidden.parked)
             if window.frame.origin == hidden.parked.origin || entry.isStillHidden(window, on: connected) {
-                guard entry.restore(on: connected, preferred: session.windows[index].placement.monitor) else { continue }
+                if !entry.restore(on: connected, preferred: session.windows[index].placement.monitor) {
+                    if lastAttempt {
+                        // Track it as parked, so a workspace switch, pausing or quitting brings it back.
+                        let workspace = session.windows[index].placement.workspace
+                        let number = WorkspaceCommand.numbers.contains(workspace) ? workspace : activeWorkspace
+                        workspaces[number, default: Workspace()].parked.append(entry)
+                        stuck += 1
+                    } else {
+                        retry = true
+                    }
+                    continue
+                }
                 moved = true
             }
             session.windows[index].hidden = nil
         }
+        if !retry {
+            checkedForParkedWindows = true
+            // Windows that no longer exist cannot be recovered.
+            for index in saved where !found.contains(index) { session.windows[index].hidden = nil }
+        }
+        if stuck > 0 { reportIssue("\(stuck) Fenster ließen sich nach dem Neustart nicht einblenden.") }
         saveSession()
-        return moved
+        return moved || retry
     }
 
     @discardableResult
@@ -694,6 +776,17 @@ final class TilingApp: NSObject, NSApplicationDelegate {
                 (focused ?? windows.first)?.focus()
             }
         }
+        retryStuckWindows()
+    }
+
+    /// Windows of the active workspace that could not be brought back are retried a few times.
+    private func retryStuckWindows() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard workspaces[activeWorkspace]?.parked.isEmpty == false,
+              activeRestoreRetries < 5, now >= nextActiveRestore else { return }
+        activeRestoreRetries += 1
+        nextActiveRestore = now + 1
+        restoreWorkspace(activeWorkspace, focusing: false)
     }
 
     private func apply(_ displayIDs: Set<CGDirectDisplayID>) {
@@ -721,6 +814,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         if number == activeWorkspace {
             apply(changed)
             if !movingFocused, workspaces[number]?.parked.isEmpty == false {
+                activeRestoreRetries = 0
                 restoreWorkspace(number)
             }
             return
@@ -749,10 +843,12 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         var parked: [ParkedWindow] = []
         for window in outgoing {
             guard let entry = window.park(on: displays) else {
-                let stillParked = parked.filter { !restore($0, on: displays) }
-                workspaces[activeWorkspace, default: Workspace()].parked += stillParked
-                saveSession()
-                reportIssue("Ein Fenster ließ sich nicht ausblenden. Arbeitsfläche bleibt aktiv.")
+                // Bring back what was already parked. Windows that fail are retried on later refreshes.
+                workspaces[activeWorkspace, default: Workspace()].parked += parked
+                activeRestoreRetries = 0
+                let failed = restoreWorkspace(activeWorkspace, focusing: false)
+                reportIssue("Ein Fenster ließ sich nicht ausblenden. Arbeitsfläche bleibt aktiv."
+                    + (failed > 0 ? " \(failed) Fenster werden erneut eingeblendet." : ""))
                 return false
             }
             recordParking(entry)
@@ -775,6 +871,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         if let target { workspaces[number, default: Workspace()].lastFocus = target }
 
         activeWorkspace = number
+        activeRestoreRetries = 0
         saveSession()
         windows = alreadyVisible + (moving.map { [$0] } ?? [])
         restoreWorkspace(number, alreadyVisible: alreadyVisible)
@@ -784,7 +881,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         return true
     }
 
-    private func restoreWorkspace(_ number: Int, alreadyVisible: [ManagedWindow] = []) {
+    @discardableResult
+    private func restoreWorkspace(_ number: Int, alreadyVisible: [ManagedWindow] = [], focusing: Bool = true) -> Int {
         let parked = workspaces[number]?.parked ?? []
         var failed: [ParkedWindow] = []
         for entry in parked where entry.window.exists {
@@ -798,10 +896,11 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         workspaces[number, default: Workspace()].parked = failed
         saveSession()
         reportIssue(failed.isEmpty ? nil : "Fenster ließ sich nicht einblenden. Erneut auf die Zahl klicken.")
-        focusAfterSwitch = true
+        if focusing { focusAfterSwitch = true }
         finishReturningBy = ProcessInfo.processInfo.systemUptime + 0.35
         settleUntil = ProcessInfo.processInfo.systemUptime + 0.06
         scheduleWorkspaceRefresh()
+        return failed.count
     }
 
     private func scheduleWorkspaceRefresh() {

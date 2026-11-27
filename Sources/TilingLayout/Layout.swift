@@ -15,6 +15,13 @@ public struct Layout: Codable, Equatable {
 
     public init() {}
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        side = try container.decodeIfPresent(Side.self, forKey: .side) ?? .left
+        let percent = try container.decodeIfPresent(Int.self, forKey: .mainPercent) ?? 60
+        mainPercent = min(90, max(10, percent))
+    }
+
     public mutating func adjustMain(by points: Int) {
         mainPercent = min(90, max(10, mainPercent + points))
     }

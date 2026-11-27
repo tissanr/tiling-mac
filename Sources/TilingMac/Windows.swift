@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CryptoKit
+import OSLog
 import TilingLayout
 
 struct Display {
@@ -66,7 +67,10 @@ struct ManagedWindow {
         else { return nil }
         let current = element.frame ?? CGRect(origin: point, size: frame.size)
         guard display.bounds.contains(CGPoint(x: current.midX, y: current.midY)) ||
-                display.bounds.contains(current.origin) else { return nil }
+                display.bounds.contains(current.origin) else {
+            _ = setOrigin(frame.origin)
+            return nil
+        }
         return ManagedWindow(id: id, app: app, element: element, displayID: display.id, frame: current)
     }
 
@@ -77,6 +81,8 @@ struct ManagedWindow {
 
     var exists: Bool {
         guard !app.isTerminated else { return false }
+        // A busy app answers with a timeout, which counts as still open.
+        AXUIElementSetMessagingTimeout(element, 0.15)
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value)
         return result != .invalidUIElement
@@ -117,17 +123,67 @@ struct ManagedWindow {
         AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     }
 
-    func move(to target: CGRect) {
-        guard !frame.isClose(to: target, tolerance: 1) else { return }
+    /// Moves the window into `target`. Returns false when the app keeps the window larger than the tile.
+    @discardableResult
+    func move(to target: CGRect) -> Bool {
+        guard !frame.isClose(to: target, tolerance: 1) else { return true }
         var position = target.origin
         var size = target.size
         guard let axPosition = AXValueCreate(.cgPoint, &position),
-              let axSize = AXValueCreate(.cgSize, &size) else { return }
+              let axSize = AXValueCreate(.cgSize, &size) else { return true }
+
+        // Electron/Chromium apps (e.g. Teams) silently ignore resizes while
+        // AXEnhancedUserInterface is on, so switch it off for the duration of the move.
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        let enhanced = application.attribute(Self.enhancedUserInterface) as? Bool == true
+        if enhanced {
+            AXUIElementSetAttributeValue(application, Self.enhancedUserInterface as CFString, kCFBooleanFalse)
+        }
+        defer {
+            if enhanced {
+                AXUIElementSetAttributeValue(application, Self.enhancedUserInterface as CFString, kCFBooleanTrue)
+            }
+        }
 
         // Resizing can constrain the position at the edge of a screen.
-        AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
-        AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axSize)
-        AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
+        let first = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
+        let resize = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axSize)
+        let second = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
+        guard let actual = element.frame else {
+            Self.logger.error("\(self.label, privacy: .public): Rahmen nach dem Verschieben nicht lesbar")
+            return true
+        }
+        if !actual.isClose(to: target, tolerance: 2) {
+            Self.logger.notice("""
+                \(self.label, privacy: .public): Kachel \(Self.describe(target), privacy: .public), \
+                erhalten \(Self.describe(actual), privacy: .public), vorher \(Self.describe(self.frame), privacy: .public), \
+                AX Position \(first.rawValue, privacy: .public)/\(second.rawValue, privacy: .public), \
+                Größe \(resize.rawValue, privacy: .public), \
+                Größe änderbar \(self.element.isSettable(kAXSizeAttribute), privacy: .public), \
+                EnhancedUI \(enhanced, privacy: .public)
+                """)
+            // Some apps (e.g. Electron) apply a resize asynchronously; record where the window ends up.
+            let element = element, label = label
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard let later = element.frame else { return }
+                Self.logger.notice("\(label, privacy: .public): nach 0,5 s \(Self.describe(later), privacy: .public)")
+            }
+        }
+        // Apps that size in steps (Terminal rounds to whole text lines) overshoot slightly.
+        return actual.width <= target.width + Self.stepTolerance && actual.height <= target.height + Self.stepTolerance
+    }
+
+    private static let enhancedUserInterface = "AXEnhancedUserInterface"
+    private static let stepTolerance: CGFloat = 24
+
+    private static let logger = Logger(subsystem: "local.tilingmac.app", category: "Move")
+
+    private var label: String {
+        "\(app.localizedName ?? appKey ?? "?") #\(id)"
+    }
+
+    private static func describe(_ rect: CGRect) -> String {
+        "\(Int(rect.minX)),\(Int(rect.minY)) \(Int(rect.width))×\(Int(rect.height))"
     }
 }
 

@@ -66,7 +66,10 @@ struct ManagedWindow {
         else { return nil }
         let current = element.frame ?? CGRect(origin: point, size: frame.size)
         guard display.bounds.contains(CGPoint(x: current.midX, y: current.midY)) ||
-                display.bounds.contains(current.origin) else { return nil }
+                display.bounds.contains(current.origin) else {
+            _ = setOrigin(frame.origin)
+            return nil
+        }
         return ManagedWindow(id: id, app: app, element: element, displayID: display.id, frame: current)
     }
 
@@ -77,6 +80,8 @@ struct ManagedWindow {
 
     var exists: Bool {
         guard !app.isTerminated else { return false }
+        // A busy app answers with a timeout, which counts as still open.
+        AXUIElementSetMessagingTimeout(element, 0.15)
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value)
         return result != .invalidUIElement

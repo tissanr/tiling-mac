@@ -29,4 +29,28 @@ final class SavedSessionTests: XCTestCase {
         XCTAssertEqual(restored.index(ofApp: "example.app", instance: "new", fingerprint: "two", excluding: []), 1)
         XCTAssertNil(restored.index(ofApp: "example.app", instance: "new", fingerprint: "two", excluding: [1]))
     }
+
+    private func window(_ instance: String, _ fingerprint: String? = nil, app: String = "example.app") -> SavedSession.Window {
+        .init(app: app, instance: instance, fingerprint: fingerprint,
+              placement: .init(workspace: 4, monitor: "m", order: 0))
+    }
+
+    func testFingerprintOnlyMatchesWindowsOfAnEarlierRun() {
+        let session = SavedSession(windows: [window("10:100:5", "zsh"), window("20:200:7", "zsh")])
+        // A new window in the same run of the app is new, even with the title of a closed window.
+        XCTAssertNil(session.index(ofApp: "example.app", instance: "20:200:8", fingerprint: "zsh", excluding: [0]))
+        XCTAssertEqual(session.index(ofApp: "example.app", instance: "20:200:8", fingerprint: "zsh", excluding: []), 0)
+        // After a relaunch, the window comes back under a new process.
+        XCTAssertEqual(session.index(ofApp: "example.app", instance: "30:300:1", fingerprint: "zsh", excluding: []), 1)
+    }
+
+    func testPruningRemovesClosedWindowsAndCapsDormantEntries() {
+        var session = SavedSession(windows: [
+            window("a"), window("b"), window("c"), window("d"), window("x", app: "other.app"),
+        ])
+        let mapping = session.prune(closed: [1], live: [0], dormantLimit: 1)
+        XCTAssertEqual(session.windows.map(\.instance), ["a", "d", "x"])
+        XCTAssertEqual(mapping, [0: 0, 3: 1, 4: 2])
+        XCTAssertNil(session.prune(closed: [], live: [0], dormantLimit: 1))
+    }
 }

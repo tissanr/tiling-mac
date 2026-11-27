@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import TilingLayout
 import XCTest
 
@@ -76,5 +77,13 @@ final class LayoutTests: XCTestCase {
         layout.rotate()
         XCTAssertEqual(layout.frames(count: 0, in: screen), [])
         XCTAssertEqual(layout.frames(count: 1, in: screen), [screen.insetBy(dx: 8, dy: 8)])
+    }
+
+    func testDecodingClampsTheMainRatio() throws {
+        let decode = { (json: String) in try JSONDecoder().decode(Layout.self, from: Data(json.utf8)) }
+        XCTAssertEqual(try decode(#"{"side":"top","mainPercent":150}"#).mainPercent, 90)
+        XCTAssertEqual(try decode(#"{"side":"top","mainPercent":0}"#).mainPercent, 10)
+        XCTAssertEqual(try decode(#"{"side":"top","mainPercent":0}"#).side, .top)
+        XCTAssertEqual(try decode("{}"), Layout())
     }
 }

@@ -1,18 +1,26 @@
 import Carbon
 
 enum Shortcut: UInt32, CaseIterable {
-    case next = 1, previous, promote, shrink, grow, rotate, swap, mirror
+    // Raw values tag the menu items, so new cases go at the end.
+    case next = 1, previous, promote, shrink, grow, rotate, swap, mirror, turn, moveUp, moveDown
 
     var key: Int {
         switch self {
-        case .next: return kVK_ANSI_J
-        case .previous: return kVK_ANSI_K
+        case .next, .moveDown: return kVK_ANSI_J
+        case .previous, .moveUp: return kVK_ANSI_K
         case .promote: return kVK_Return
         case .shrink: return kVK_ANSI_H
         case .grow: return kVK_ANSI_L
-        case .rotate: return kVK_ANSI_R
+        case .rotate, .turn: return kVK_ANSI_R
         case .swap: return kVK_ANSI_S
         case .mirror: return kVK_ANSI_M
+        }
+    }
+
+    var modifiers: Int {
+        switch self {
+        case .turn, .moveUp, .moveDown: return controlKey | cmdKey | shiftKey
+        default: return controlKey | cmdKey
         }
     }
 
@@ -23,9 +31,12 @@ enum Shortcut: UInt32, CaseIterable {
         case .promote: return "Fokus zum Hauptfenster machen · Return"
         case .shrink: return "Hauptbereich verkleinern · H"
         case .grow: return "Hauptbereich vergrößern · L"
-        case .rotate: return "Layout im Uhrzeigersinn drehen · R"
+        case .rotate: return "Fenster rotieren, 2. wird Hauptfenster · R"
         case .swap: return "Fenster 1 und 2 tauschen · S"
         case .mirror: return "Layout auf diesem Monitor spiegeln · M"
+        case .turn: return "Layout im Uhrzeigersinn drehen · ⇧R"
+        case .moveUp: return "Fenster eine Position nach vorn · ⇧K"
+        case .moveDown: return "Fenster eine Position nach hinten · ⇧J"
         }
     }
 }
@@ -57,7 +68,7 @@ final class GlobalShortcuts {
     init(action: @escaping (Command) -> Void) {
         self.action = action
         var bindings: [(command: Command, key: Int, modifiers: Int)] =
-            Shortcut.allCases.map { (.layout($0), $0.key, controlKey | cmdKey) }
+            Shortcut.allCases.map { (.layout($0), $0.key, $0.modifiers) }
         for (number, key) in zip(WorkspaceCommand.numbers, WorkspaceCommand.keys) {
             bindings.append((.workspace(.move(number)), key, cmdKey | optionKey))
             bindings.append((.workspace(.activate(number)), key, cmdKey))

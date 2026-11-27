@@ -122,17 +122,21 @@ struct ManagedWindow {
         AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     }
 
-    func move(to target: CGRect) {
-        guard !frame.isClose(to: target, tolerance: 1) else { return }
+    /// Moves the window into `target`. Returns false when the app keeps the window larger than the tile.
+    @discardableResult
+    func move(to target: CGRect) -> Bool {
+        guard !frame.isClose(to: target, tolerance: 1) else { return true }
         var position = target.origin
         var size = target.size
         guard let axPosition = AXValueCreate(.cgPoint, &position),
-              let axSize = AXValueCreate(.cgSize, &size) else { return }
+              let axSize = AXValueCreate(.cgSize, &size) else { return true }
 
         // Resizing can constrain the position at the edge of a screen.
         AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
         AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axSize)
         AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
+        guard let actual = element.frame else { return true }
+        return actual.width <= target.width + 2 && actual.height <= target.height + 2
     }
 }
 

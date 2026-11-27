@@ -33,6 +33,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private static let parkedRecoveryLimit = 5
     private var activeRestoreRetries = 0
     private var nextActiveRestore: TimeInterval = 0
+    private var constrainedApps: [CGDirectDisplayID: Set<String>] = [:]
     private var states: [CGDirectDisplayID: DisplayState] {
         get { workspaces[activeWorkspace]?.displays ?? [:] }
         set { workspaces[activeWorkspace, default: Workspace()].displays = newValue }
@@ -157,7 +158,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         workspaceHelp.title = workspaceShortcutLabel
         workspaceHelp.isEnabled = false
         menu.addItem(workspaceHelp)
-        let help = NSMenuItem(title: "Tastenkürzel mit ⌃⌘", action: nil, keyEquivalent: "")
+        let help = NSMenuItem(title: "Tastenkürzel mit ⌃⌘ (⇧ = zusätzlich Shift)", action: nil, keyEquivalent: "")
         help.isEnabled = false
         menu.addItem(help)
         for shortcut in Shortcut.allCases {
@@ -791,14 +792,22 @@ final class TilingApp: NSObject, NSApplicationDelegate {
 
     private func apply(_ displayIDs: Set<CGDirectDisplayID>) {
         let byID = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0) })
+        let reported = constrainedApps.values.reduce(into: Set<String>()) { $0.formUnion($1) }
         for id in displayIDs {
             guard let state = states[id] else { continue }
             let tiled = state.order.compactMap { byID[$0] }.filter { !isFloating($0) }
             let frames = state.layout.frames(count: tiled.count, in: state.workArea)
-            for (window, frame) in zip(tiled, frames) {
-                window.move(to: frame)
+            var constrained: Set<String> = []
+            for (window, frame) in zip(tiled, frames) where !window.move(to: frame) {
+                constrained.insert(window.app.localizedName ?? window.appKey ?? "Eine App")
             }
+            constrainedApps[id] = constrained.isEmpty ? nil : constrained
         }
+        constrainedApps = constrainedApps.filter { id, _ in displays.contains { $0.id == id } }
+        let apps = constrainedApps.values.reduce(into: Set<String>()) { $0.formUnion($1) }
+        guard apps != reported else { return }
+        reportIssue(apps.isEmpty ? nil : apps.sorted().joined(separator: ", ")
+            + ": Fenster ist größer als seine Kachel (Mindestgröße der App)")
     }
 
     private func perform(_ command: Command) {
@@ -922,6 +931,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         guard let id = displayID ?? focused?.displayID ?? pointerDisplay?.id ?? displays.first?.id,
               var state = states[id] else { return }
         let floating = Set(windows.filter { isFloating($0) }.map(\.id))
+        // Windows that are still on their way back from a workspace switch are not tiled yet.
+        let tiled = Set(windows.filter { !isFloating($0) }.map(\.id))
 
         switch shortcut {
         case .next, .previous:
@@ -948,6 +959,13 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         case .grow:
             state.layout.adjustMain(by: 5)
         case .rotate:
+            state.order = TileOrder.rotated(state.order, isTiled: tiled.contains)
+        case .moveUp, .moveDown:
+            guard let focused, let order = TileOrder.moved(
+                focused.id, by: shortcut == .moveUp ? -1 : 1, in: state.order, isTiled: tiled.contains
+            ) else { return }
+            state.order = order
+        case .turn:
             state.layout.rotate()
         case .mirror:
             state.layout.mirror()

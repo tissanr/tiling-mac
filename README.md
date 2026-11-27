@@ -26,7 +26,7 @@ TilingMac ist eine Swift-App für die Menüleiste. Sie ordnet Standardfenster pr
 
 - Einzelne Tastenkürzel funktionieren noch nicht zuverlässig. Welche Kombinationen und Apps betroffen sind, wird in [GitHub-Issue #1](https://github.com/tissanr/tiling-mac/issues/1) erfasst. `⌘` plus Zahl ist absichtlich systemweit belegt und kann etwa die Tab-Auswahl im Browser übernehmen.
 - Die Arbeitsflächen sind virtuell und liegen innerhalb eines macOS-Schreibtischs. Am Bildschirmrand kann beim Parken je nach Fenster und Monitoranordnung ein schmaler Rand sichtbar bleiben.
-- Dialoge und native Vollbildfenster bleiben frei. Apps können Mindestgrößen erzwingen. TilingMac öffnet geschlossene Apps bei der Wiederherstellung nicht automatisch.
+- Dialoge und native Vollbildfenster bleiben frei. Apps können Mindestgrößen erzwingen. Ist ein Fenster größer als seine Kachel, meldet das Menü die App. TilingMac öffnet geschlossene Apps bei der Wiederherstellung nicht automatisch.
 
 ## Lokal starten
 
@@ -39,7 +39,7 @@ open .build/TilingMac.app
 
 Beim ersten Start **TilingMac** unter **Systemeinstellungen → Datenschutz & Sicherheit** für die Bedienungshilfen freigeben. In macOS 27 liegt der Schalter unter **Gerätesteuerung und Datenzugriff**. Das Menü von TilingMac bietet den direkten Einstieg **Freigabeeinstellungen öffnen**. Falls die Zahlenleiste fehlt, unter **Systemeinstellungen → Menüleiste** prüfen, ob TilingMac eingeblendet ist.
 
-Ein **Linksklick** auf eine Zahl wechselt die Arbeitsfläche. Ein **Rechtsklick** öffnet das Menü mit dem Status, der Monitorauswahl zum Spiegeln, den **Schwebenden Apps** und **Tiling pausieren**. Im pausierten Zustand gibt TilingMac seine globalen Kürzel frei.
+Ein **Linksklick** auf eine Zahl wechselt die Arbeitsfläche. Ein **Rechtsklick** öffnet das Menü mit dem Status, der Monitorauswahl zum Spiegeln, den **Schwebenden Apps** und **Tiling pausieren**. Im pausierten Zustand gibt TilingMac seine globalen Kürzel frei und holt die Fenster aller Arbeitsflächen zurück auf den Bildschirm. Beim Fortsetzen werden sie wieder ihren Arbeitsflächen zugeordnet.
 
 ## Tastenkürzel
 
@@ -49,8 +49,10 @@ Ein **Linksklick** auf eine Zahl wechselt die Arbeitsfläche. Ein **Rechtsklick*
 | `⌥⌘1` bis `⌥⌘0` | Aktives Fenster verschieben und zur Zielarbeitsfläche wechseln |
 | `⌃⌘J` / `⌃⌘K` | Nächstes oder vorheriges Fenster fokussieren |
 | `⌃⌘Return` | Fokussiertes Fenster zum Hauptfenster machen |
+| `⌃⌘⇧K` / `⌃⌘⇧J` | Fokussiertes Fenster eine Position nach vorn (Richtung Hauptfenster) oder nach hinten verschieben |
 | `⌃⌘H` / `⌃⌘L` | Hauptbereich um fünf Prozentpunkte verkleinern oder vergrößern |
-| `⌃⌘R` | Layout im Uhrzeigersinn drehen |
+| `⌃⌘R` | Fenster rotieren: Das zweite Fenster wird Hauptfenster, die übrigen rücken nach, das bisherige Hauptfenster kommt ans Ende |
+| `⌃⌘⇧R` | Layout im Uhrzeigersinn drehen (Hauptbereich links, oben, rechts, unten) |
 | `⌃⌘S` | Die ersten beiden gekachelten Fenster tauschen |
 | `⌃⌘M` | Hauptbereich auf die gegenüberliegende Seite spiegeln |
 

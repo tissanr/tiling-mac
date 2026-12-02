@@ -63,6 +63,13 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private let menu = NSMenu()
     private let floatingAppsMenu = NSMenu()
     private let mirrorMenu = NSMenu()
+    private let gapMenu = NSMenu()
+    private static let gapKey = "windowGap"
+    private static let gapPresets: [CGFloat] = [0, 3, 7, 12, 16, 24]
+    private var gap: CGFloat = {
+        guard let stored = UserDefaults.standard.object(forKey: gapKey) as? Double else { return Layout.defaultGap }
+        return min(Layout.gapRange.upperBound, max(Layout.gapRange.lowerBound, CGFloat(stored)))
+    }()
     private static let floatingAppsKey = "floatingApps"
     private static let defaultFloatingApps = [
         "com.apple.systempreferences": "Systemeinstellungen",
@@ -158,16 +165,21 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         mirrorMenu.autoenablesItems = false
         mirrorEntry.submenu = mirrorMenu
         menu.addItem(mirrorEntry)
+        let gapEntry = NSMenuItem(title: "Fensterabstand", action: nil, keyEquivalent: "")
+        gapEntry.submenu = gapMenu
+        rebuildGapMenu()
+        menu.addItem(gapEntry)
         menu.addItem(.separator())
 
         workspaceHelp.title = workspaceShortcutLabel
         workspaceHelp.isEnabled = false
         menu.addItem(workspaceHelp)
-        let help = NSMenuItem(title: "Tastenkürzel mit ⌃⌘ (⇧ = zusätzlich Shift)", action: nil, keyEquivalent: "")
+        let help = NSMenuItem(title: "Tastenkürzel", action: nil, keyEquivalent: "")
         help.isEnabled = false
         menu.addItem(help)
         for shortcut in Shortcut.allCases {
-            let entry = NSMenuItem(title: shortcut.label, action: #selector(performMenuShortcut), keyEquivalent: "")
+            let entry = NSMenuItem(title: shortcut.label, action: #selector(performMenuShortcut), keyEquivalent: shortcut.menuKey)
+            entry.keyEquivalentModifierMask = shortcut.menuModifiers
             entry.target = self
             entry.tag = Int(shortcut.rawValue)
             menu.addItem(entry)
@@ -259,6 +271,60 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         reset.target = self
         reset.isEnabled = floatingApps != Self.defaultFloatingApps
         floatingAppsMenu.addItem(reset)
+    }
+
+    private func rebuildGapMenu() {
+        gapMenu.removeAllItems()
+        for value in Self.gapPresets {
+            let entry = NSMenuItem(title: "\(Int(value)) pt", action: #selector(selectGap), keyEquivalent: "")
+            entry.target = self
+            entry.representedObject = Double(value)
+            entry.state = value == gap ? .on : .off
+            gapMenu.addItem(entry)
+        }
+        gapMenu.addItem(.separator())
+        let custom = Self.gapPresets.contains(gap) ? "Eigener Wert …" : "Eigener Wert (\(Int(gap)) pt) …"
+        let entry = NSMenuItem(title: custom, action: #selector(enterGap), keyEquivalent: "")
+        entry.target = self
+        entry.state = Self.gapPresets.contains(gap) ? .off : .on
+        gapMenu.addItem(entry)
+    }
+
+    @objc private func selectGap(_ item: NSMenuItem) {
+        guard let value = item.representedObject as? Double else { return }
+        setGap(CGFloat(value))
+    }
+
+    @objc private func enterGap() {
+        let alert = NSAlert()
+        alert.messageText = "Fensterabstand"
+        alert.informativeText = "Abstand zwischen den Fenstern und zum Bildschirmrand in Punkten "
+            + "(\(Int(Layout.gapRange.lowerBound))–\(Int(Layout.gapRange.upperBound)))."
+        let field = NSTextField(string: "\(Int(gap))")
+        field.frame = NSRect(x: 0, y: 0, width: 80, height: 24)
+        let formatter = NumberFormatter()
+        formatter.allowsFloats = false
+        formatter.minimum = NSNumber(value: Double(Layout.gapRange.lowerBound))
+        formatter.maximum = NSNumber(value: Double(Layout.gapRange.upperBound))
+        field.formatter = formatter
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Übernehmen")
+        alert.addButton(withTitle: "Abbrechen")
+        alert.window.initialFirstResponder = field
+        if #available(macOS 14, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        setGap(CGFloat(field.integerValue))
+    }
+
+    private func setGap(_ value: CGFloat) {
+        gap = min(Layout.gapRange.upperBound, max(Layout.gapRange.lowerBound, value.rounded()))
+        UserDefaults.standard.set(Double(gap), forKey: Self.gapKey)
+        rebuildGapMenu()
+        refresh(force: true)
     }
 
     @objc private func addFloatingApp() {
@@ -834,7 +900,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         for id in displayIDs {
             guard let state = states[id] else { continue }
             let tiled = state.order.compactMap { byID[$0] }.filter { !isFloating($0) }
-            let frames = state.layout.frames(count: tiled.count, in: state.workArea)
+            let frames = state.layout.frames(count: tiled.count, in: state.workArea, gap: gap)
             var constrained: Set<String> = []
             for (window, frame) in zip(tiled, frames) where !window.move(to: frame) {
                 constrained.insert(window.app.localizedName ?? window.appKey ?? "Eine App")
@@ -1007,6 +1073,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             state.layout.rotate()
         case .mirror:
             state.layout.mirror()
+        case .cycleLayout:
+            state.layout.cycleKind()
         }
         states[id] = state
         changed.insert(id)

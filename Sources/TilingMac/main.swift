@@ -28,6 +28,11 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private var monitorAttempts: [Int: Int] = [:]
     private static let monitorAttemptLimit = 3
     private var lastScan: Set<String> = []
+    /// Tabs that replaced another tab of the same window in the last scan (old window → new window).
+    private var tabSuccessors: [CGWindowID: CGWindowID] = [:]
+    /// When each window was last on screen, so a tab switch that spans two scans is still recognised.
+    private var lastSeen: [String: TimeInterval] = [:]
+    private static let tabSwitchWindow: TimeInterval = 2
     private var checkedForParkedWindows = false
     private var parkedRecoveryAttempts = 0
     private static let parkedRecoveryLimit = 5
@@ -427,6 +432,12 @@ final class TilingApp: NSObject, NSApplicationDelegate {
                 states[display]?.order[index] = current.id
             }
         }
+        for (old, new) in tabSuccessors {
+            for display in Array(states.keys) {
+                guard let index = states[display]?.order.firstIndex(of: old) else { continue }
+                states[display]?.order[index] = new
+            }
+        }
         let expired = ProcessInfo.processInfo.systemUptime >= finishReturningBy
         returningWindows.removeAll { entry in expired || visible.contains { $0.matches(entry) } }
         let pendingReturnIDs = Set(returningWindows.map(\.id))
@@ -473,6 +484,21 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         let previousScan = lastScan
         lastScan = Set(scanned.map(\.instanceKey))
         var visible: [CGWindowID: ManagedWindow] = [:]
+        let parkedKeys = Set(parked.map(\.1.window.instanceKey))
+        let returningKeys = Set(returningWindows.map(\.instanceKey))
+        let now = ProcessInfo.processInfo.systemUptime
+        for key in lastScan { lastSeen[key] = now }
+        lastSeen = lastSeen.filter { key, _ in windowRecords[key] != nil || lastScan.contains(key) }
+        var vanishedTabs = windowRecords.filter { key, _ in
+            !lastScan.contains(key) && now - (lastSeen[key] ?? -.infinity) <= Self.tabSwitchWindow
+                && !parkedKeys.contains(key) && !returningKeys.contains(key)
+        }.map { key, record in
+            (key: key, candidate: TabSuccession.Candidate(
+                id: record.window.id, pid: record.window.app.processIdentifier,
+                lastFrame: record.window.frame, currentFrame: Windows.currentFrame(of: record.window.id)
+            ))
+        }
+        tabSuccessors = [:]
 
         for original in known + new {
             let key = original.instanceKey
@@ -498,11 +524,23 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             var window = original
             let prior = windowRecords[key]
             let index = prior?.index ?? bind(window, app: app, on: actual)
+            // A newly selected tab takes over the place of the tab it replaces.
+            var isTabSwitch = false
+            if !previousScan.contains(key), !returningKeys.contains(key),
+               let predecessor = TabSuccession.predecessor(
+                   pid: original.app.processIdentifier, frame: original.frame, among: vanishedTabs.map(\.candidate)),
+               let position = vanishedTabs.firstIndex(where: { $0.candidate.id == predecessor }),
+               let predecessorIndex = windowRecords[vanishedTabs[position].key]?.index {
+                session.windows[index].placement = session.windows[predecessorIndex].placement
+                tabSuccessors[predecessor] = original.id
+                vanishedTabs.remove(at: position)
+                isTabSwitch = true
+            }
             let destination = session.windows[index].placement
             // Windows of hidden apps and minimized windows miss workspace switches.
             // When they show up again, they go back to their own workspace.
             let reappeared = prior != nil && !previousScan.contains(key)
-            if prior == nil || reappeared, destination.workspace != activeWorkspace,
+            if !isTabSwitch, prior == nil || reappeared, destination.workspace != activeWorkspace,
                WorkspaceCommand.numbers.contains(destination.workspace), let entry = window.park(on: connected) {
                 recordParking(entry)
                 workspaces[destination.workspace, default: Workspace()].parked.append(entry)

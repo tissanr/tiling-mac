@@ -231,6 +231,14 @@ enum Windows {
         let frame: CGRect
     }
 
+    /// The window's current frame from the window server, or nil when the window no longer exists.
+    static func currentFrame(of id: CGWindowID) -> CGRect? {
+        guard let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+              let entry = info.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }),
+              let bounds = entry[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: bounds)
+    }
+
     static func visible(on displays: [Display], recovering ids: Set<CGWindowID> = []) -> [ManagedWindow]? {
         let options: CGWindowListOption = ids.isEmpty ? [.optionOnScreenOnly, .excludeDesktopElements] : .excludeDesktopElements
         guard let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]

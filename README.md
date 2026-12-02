@@ -41,7 +41,7 @@ Alternativ kopiert `make install` die App nach `~/Applications` (anderer Ort üb
 
 Beim ersten Start **TilingMac** unter **Systemeinstellungen → Datenschutz & Sicherheit** für die Bedienungshilfen freigeben. In macOS 27 liegt der Schalter unter **Gerätesteuerung und Datenzugriff**. Das Menü von TilingMac bietet den direkten Einstieg **Freigabeeinstellungen öffnen**. Falls die Zahlenleiste fehlt, unter **Systemeinstellungen → Menüleiste** prüfen, ob TilingMac eingeblendet ist.
 
-Ein **Linksklick** auf eine Zahl wechselt die Arbeitsfläche. Ein **Rechtsklick** öffnet das Menü mit dem Status, der Monitorauswahl zum Spiegeln, den **Schwebenden Apps** und **Tiling pausieren**. Im pausierten Zustand gibt TilingMac seine globalen Kürzel frei und holt die Fenster aller Arbeitsflächen zurück auf den Bildschirm. Beim Fortsetzen werden sie wieder ihren Arbeitsflächen zugeordnet.
+Ein **Linksklick** auf eine Zahl wechselt die Arbeitsfläche. Ein **Rechtsklick** öffnet das Menü mit dem Status, der Monitorauswahl zum Spiegeln, den **Schwebenden Apps**, dem **Fensterabstand** und **Tiling pausieren**. Der Fensterabstand gilt zwischen den Fenstern und zum Bildschirmrand. Wählbar sind 0, 3, 7, 12, 16 und 24 pt oder ein eigener Wert bis 64 pt, Standard sind 7 pt. Im pausierten Zustand gibt TilingMac seine globalen Kürzel frei und holt die Fenster aller Arbeitsflächen zurück auf den Bildschirm. Beim Fortsetzen werden sie wieder ihren Arbeitsflächen zugeordnet.
 
 ## Tastenkürzel
 
@@ -54,9 +54,18 @@ Ein **Linksklick** auf eine Zahl wechselt die Arbeitsfläche. Ein **Rechtsklick*
 | `⌃⌘⇧K` / `⌃⌘⇧J` | Fokussiertes Fenster eine Position nach vorn (Richtung Hauptfenster) oder nach hinten verschieben |
 | `⌃⌘H` / `⌃⌘L` | Hauptbereich um fünf Prozentpunkte verkleinern oder vergrößern |
 | `⌃⌘R` | Fenster rotieren: Das zweite Fenster wird Hauptfenster, die übrigen rücken nach, das bisherige Hauptfenster kommt ans Ende |
-| `⌃⌘⇧R` | Layout im Uhrzeigersinn drehen (Hauptbereich links, oben, rechts, unten) |
+| `⌃⌘⇧R` | Layout drehen: im Stapel den Hauptbereich nach links, oben, rechts, unten; in drei Spalten die Hauptspalte nach links, Mitte, rechts |
 | `⌃⌘S` | Die ersten beiden gekachelten Fenster tauschen |
-| `⌃⌘M` | Hauptbereich auf die gegenüberliegende Seite spiegeln |
+| `⌃⌘M` | Hauptbereich auf die gegenüberliegende Seite spiegeln (in drei Spalten: links und rechts tauschen) |
+| `⌃⌘T` | Layout wechseln: Stapel, drei Spalten, drei Spalten mit Fenster 2 unter dem Hauptfenster |
+
+**Layouts.** `⌃⌘T` schaltet pro Monitor durch drei Layouts, angelehnt an bekannte Tiling-Window-Manager:
+
+- *Stapel* (Standard, wie `rivertile` oder xmonads `Tall`): Hauptfenster auf einer Seite, die übrigen daneben gestapelt. `⌃⌘⇧R` dreht den Hauptbereich nach links, oben, rechts oder unten, `⌃⌘M` spiegelt ihn.
+- *Drei Spalten* (wie xmonads `ThreeColMid`/`ThreeCol`, Amethysts „3Column Middle/Left/Right“, dwms `centeredmaster`): Hauptfenster in einer Spalte, die übrigen verteilt auf die beiden anderen, die Spalte neben dem Hauptfenster zuerst. `⌃⌘⇧R` schiebt die Hauptspalte von links über die Mitte nach rechts, `⌃⌘M` tauscht links und rechts.
+- *Drei Spalten mit 2 unten*: wie *Drei Spalten*, aber Fenster 2 liegt als flaches, breites Fenster unter dem Hauptfenster (30 % der Spaltenhöhe). Das greift ab vier Fenstern, damit keine Seitenspalte leer bleibt.
+
+`⌃⌘H` / `⌃⌘L` ändern die Breite des Hauptbereichs. Bei nur zwei Fenstern gilt immer der Stapel. Das Layout wird pro Monitor und Arbeitsfläche gespeichert.
 
 Layout-Kürzel wirken auf dem Monitor des fokussierten Fensters. Wenn kein verwaltetes Fenster fokussiert ist, gilt der Monitor unter dem Mauszeiger. Das Menü meldet Kombinationen, die macOS bei der Registrierung abgelehnt hat.
 

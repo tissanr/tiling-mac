@@ -145,20 +145,33 @@ struct ManagedWindow {
             }
         }
 
-        // Resizing can constrain the position at the edge of a screen.
-        let first = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
+        // Size, position, size: moving a full-height window down first pushes it past the bottom of the
+        // screen, and macOS then keeps its height. Resizing again after the move covers windows that
+        // could not grow before they were moved away from the screen edge.
         let resize = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axSize)
-        let second = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
-        guard let actual = element.frame else {
+        let first = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
+        let second = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axSize)
+        guard var actual = element.frame else {
             Self.logger.error("\(self.label, privacy: .public): Rahmen nach dem Verschieben nicht lesbar")
             return true
+        }
+        // macOS ignores a smaller height while the window reaches past the bottom of the screen.
+        // Lift it so its bottom edge sits where the tile ends, then resize and move it into place.
+        if actual.height > target.height + 2 {
+            var lifted = CGPoint(x: target.minX, y: target.maxY - actual.height)
+            if let axLifted = AXValueCreate(.cgPoint, &lifted) {
+                AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axLifted)
+                AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axSize)
+                AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
+                actual = element.frame ?? actual
+            }
         }
         if !actual.isClose(to: target, tolerance: 2) {
             Self.logger.notice("""
                 \(self.label, privacy: .public): Kachel \(Self.describe(target), privacy: .public), \
                 erhalten \(Self.describe(actual), privacy: .public), vorher \(Self.describe(self.frame), privacy: .public), \
-                AX Position \(first.rawValue, privacy: .public)/\(second.rawValue, privacy: .public), \
-                Größe \(resize.rawValue, privacy: .public), \
+                AX Größe \(resize.rawValue, privacy: .public)/\(second.rawValue, privacy: .public), \
+                Position \(first.rawValue, privacy: .public), \
                 Größe änderbar \(self.element.isSettable(kAXSizeAttribute), privacy: .public), \
                 EnhancedUI \(enhanced, privacy: .public)
                 """)
@@ -216,6 +229,14 @@ enum Windows {
         let id: CGWindowID
         let pid: pid_t
         let frame: CGRect
+    }
+
+    /// The window's current frame from the window server, or nil when the window no longer exists.
+    static func currentFrame(of id: CGWindowID) -> CGRect? {
+        guard let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+              let entry = info.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }),
+              let bounds = entry[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: bounds)
     }
 
     static func visible(on displays: [Display], recovering ids: Set<CGWindowID> = []) -> [ManagedWindow]? {

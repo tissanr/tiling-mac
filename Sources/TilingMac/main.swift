@@ -28,6 +28,11 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private var monitorAttempts: [Int: Int] = [:]
     private static let monitorAttemptLimit = 3
     private var lastScan: Set<String> = []
+    /// Tabs that replaced another tab of the same window in the last scan (old window → new window).
+    private var tabSuccessors: [CGWindowID: CGWindowID] = [:]
+    /// When each window was last on screen, so a tab switch that spans two scans is still recognised.
+    private var lastSeen: [String: TimeInterval] = [:]
+    private static let tabSwitchWindow: TimeInterval = 2
     private var checkedForParkedWindows = false
     private var parkedRecoveryAttempts = 0
     private static let parkedRecoveryLimit = 5
@@ -58,6 +63,13 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private let menu = NSMenu()
     private let floatingAppsMenu = NSMenu()
     private let mirrorMenu = NSMenu()
+    private let gapMenu = NSMenu()
+    private static let gapKey = "windowGap"
+    private static let gapPresets: [CGFloat] = [0, 3, 7, 12, 16, 24]
+    private var gap: CGFloat = {
+        guard let stored = UserDefaults.standard.object(forKey: gapKey) as? Double else { return Layout.defaultGap }
+        return min(Layout.gapRange.upperBound, max(Layout.gapRange.lowerBound, CGFloat(stored)))
+    }()
     private static let floatingAppsKey = "floatingApps"
     private static let defaultFloatingApps = [
         "com.apple.systempreferences": "Systemeinstellungen",
@@ -153,16 +165,21 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         mirrorMenu.autoenablesItems = false
         mirrorEntry.submenu = mirrorMenu
         menu.addItem(mirrorEntry)
+        let gapEntry = NSMenuItem(title: "Fensterabstand", action: nil, keyEquivalent: "")
+        gapEntry.submenu = gapMenu
+        rebuildGapMenu()
+        menu.addItem(gapEntry)
         menu.addItem(.separator())
 
         workspaceHelp.title = workspaceShortcutLabel
         workspaceHelp.isEnabled = false
         menu.addItem(workspaceHelp)
-        let help = NSMenuItem(title: "Tastenkürzel mit ⌃⌘ (⇧ = zusätzlich Shift)", action: nil, keyEquivalent: "")
+        let help = NSMenuItem(title: "Tastenkürzel", action: nil, keyEquivalent: "")
         help.isEnabled = false
         menu.addItem(help)
         for shortcut in Shortcut.allCases {
-            let entry = NSMenuItem(title: shortcut.label, action: #selector(performMenuShortcut), keyEquivalent: "")
+            let entry = NSMenuItem(title: shortcut.label, action: #selector(performMenuShortcut), keyEquivalent: shortcut.menuKey)
+            entry.keyEquivalentModifierMask = shortcut.menuModifiers
             entry.target = self
             entry.tag = Int(shortcut.rawValue)
             menu.addItem(entry)
@@ -254,6 +271,60 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         reset.target = self
         reset.isEnabled = floatingApps != Self.defaultFloatingApps
         floatingAppsMenu.addItem(reset)
+    }
+
+    private func rebuildGapMenu() {
+        gapMenu.removeAllItems()
+        for value in Self.gapPresets {
+            let entry = NSMenuItem(title: "\(Int(value)) pt", action: #selector(selectGap), keyEquivalent: "")
+            entry.target = self
+            entry.representedObject = Double(value)
+            entry.state = value == gap ? .on : .off
+            gapMenu.addItem(entry)
+        }
+        gapMenu.addItem(.separator())
+        let custom = Self.gapPresets.contains(gap) ? "Eigener Wert …" : "Eigener Wert (\(Int(gap)) pt) …"
+        let entry = NSMenuItem(title: custom, action: #selector(enterGap), keyEquivalent: "")
+        entry.target = self
+        entry.state = Self.gapPresets.contains(gap) ? .off : .on
+        gapMenu.addItem(entry)
+    }
+
+    @objc private func selectGap(_ item: NSMenuItem) {
+        guard let value = item.representedObject as? Double else { return }
+        setGap(CGFloat(value))
+    }
+
+    @objc private func enterGap() {
+        let alert = NSAlert()
+        alert.messageText = "Fensterabstand"
+        alert.informativeText = "Abstand zwischen den Fenstern und zum Bildschirmrand in Punkten "
+            + "(\(Int(Layout.gapRange.lowerBound))–\(Int(Layout.gapRange.upperBound)))."
+        let field = NSTextField(string: "\(Int(gap))")
+        field.frame = NSRect(x: 0, y: 0, width: 80, height: 24)
+        let formatter = NumberFormatter()
+        formatter.allowsFloats = false
+        formatter.minimum = NSNumber(value: Double(Layout.gapRange.lowerBound))
+        formatter.maximum = NSNumber(value: Double(Layout.gapRange.upperBound))
+        field.formatter = formatter
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Übernehmen")
+        alert.addButton(withTitle: "Abbrechen")
+        alert.window.initialFirstResponder = field
+        if #available(macOS 14, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        setGap(CGFloat(field.integerValue))
+    }
+
+    private func setGap(_ value: CGFloat) {
+        gap = min(Layout.gapRange.upperBound, max(Layout.gapRange.lowerBound, value.rounded()))
+        UserDefaults.standard.set(Double(gap), forKey: Self.gapKey)
+        rebuildGapMenu()
+        refresh(force: true)
     }
 
     @objc private func addFloatingApp() {
@@ -427,6 +498,12 @@ final class TilingApp: NSObject, NSApplicationDelegate {
                 states[display]?.order[index] = current.id
             }
         }
+        for (old, new) in tabSuccessors {
+            for display in Array(states.keys) {
+                guard let index = states[display]?.order.firstIndex(of: old) else { continue }
+                states[display]?.order[index] = new
+            }
+        }
         let expired = ProcessInfo.processInfo.systemUptime >= finishReturningBy
         returningWindows.removeAll { entry in expired || visible.contains { $0.matches(entry) } }
         let pendingReturnIDs = Set(returningWindows.map(\.id))
@@ -473,6 +550,21 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         let previousScan = lastScan
         lastScan = Set(scanned.map(\.instanceKey))
         var visible: [CGWindowID: ManagedWindow] = [:]
+        let parkedKeys = Set(parked.map(\.1.window.instanceKey))
+        let returningKeys = Set(returningWindows.map(\.instanceKey))
+        let now = ProcessInfo.processInfo.systemUptime
+        for key in lastScan { lastSeen[key] = now }
+        lastSeen = lastSeen.filter { key, _ in windowRecords[key] != nil || lastScan.contains(key) }
+        var vanishedTabs = windowRecords.filter { key, _ in
+            !lastScan.contains(key) && now - (lastSeen[key] ?? -.infinity) <= Self.tabSwitchWindow
+                && !parkedKeys.contains(key) && !returningKeys.contains(key)
+        }.map { key, record in
+            (key: key, candidate: TabSuccession.Candidate(
+                id: record.window.id, pid: record.window.app.processIdentifier,
+                lastFrame: record.window.frame, currentFrame: Windows.currentFrame(of: record.window.id)
+            ))
+        }
+        tabSuccessors = [:]
 
         for original in known + new {
             let key = original.instanceKey
@@ -498,11 +590,23 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             var window = original
             let prior = windowRecords[key]
             let index = prior?.index ?? bind(window, app: app, on: actual)
+            // A newly selected tab takes over the place of the tab it replaces.
+            var isTabSwitch = false
+            if !previousScan.contains(key), !returningKeys.contains(key),
+               let predecessor = TabSuccession.predecessor(
+                   pid: original.app.processIdentifier, frame: original.frame, among: vanishedTabs.map(\.candidate)),
+               let position = vanishedTabs.firstIndex(where: { $0.candidate.id == predecessor }),
+               let predecessorIndex = windowRecords[vanishedTabs[position].key]?.index {
+                session.windows[index].placement = session.windows[predecessorIndex].placement
+                tabSuccessors[predecessor] = original.id
+                vanishedTabs.remove(at: position)
+                isTabSwitch = true
+            }
             let destination = session.windows[index].placement
             // Windows of hidden apps and minimized windows miss workspace switches.
             // When they show up again, they go back to their own workspace.
             let reappeared = prior != nil && !previousScan.contains(key)
-            if prior == nil || reappeared, destination.workspace != activeWorkspace,
+            if !isTabSwitch, prior == nil || reappeared, destination.workspace != activeWorkspace,
                WorkspaceCommand.numbers.contains(destination.workspace), let entry = window.park(on: connected) {
                 recordParking(entry)
                 workspaces[destination.workspace, default: Workspace()].parked.append(entry)
@@ -796,7 +900,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         for id in displayIDs {
             guard let state = states[id] else { continue }
             let tiled = state.order.compactMap { byID[$0] }.filter { !isFloating($0) }
-            let frames = state.layout.frames(count: tiled.count, in: state.workArea)
+            let frames = state.layout.frames(count: tiled.count, in: state.workArea, gap: gap)
             var constrained: Set<String> = []
             for (window, frame) in zip(tiled, frames) where !window.move(to: frame) {
                 constrained.insert(window.app.localizedName ?? window.appKey ?? "Eine App")
@@ -969,6 +1073,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             state.layout.rotate()
         case .mirror:
             state.layout.mirror()
+        case .cycleLayout:
+            state.layout.cycleKind()
         }
         states[id] = state
         changed.insert(id)

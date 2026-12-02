@@ -1,8 +1,9 @@
+import AppKit
 import Carbon
 
 enum Shortcut: UInt32, CaseIterable {
     // Raw values tag the menu items, so new cases go at the end.
-    case next = 1, previous, promote, shrink, grow, rotate, swap, mirror, turn, moveUp, moveDown
+    case next = 1, previous, promote, shrink, grow, rotate, swap, mirror, turn, moveUp, moveDown, cycleLayout
 
     var key: Int {
         switch self {
@@ -14,6 +15,7 @@ enum Shortcut: UInt32, CaseIterable {
         case .rotate, .turn: return kVK_ANSI_R
         case .swap: return kVK_ANSI_S
         case .mirror: return kVK_ANSI_M
+        case .cycleLayout: return kVK_ANSI_T
         }
     }
 
@@ -24,19 +26,39 @@ enum Shortcut: UInt32, CaseIterable {
         }
     }
 
+    /// The key as AppKit shows it in a menu, so the menu lists the full combination (e.g. ⌃⌘J).
+    var menuKey: String {
+        switch self {
+        case .next, .moveDown: return "j"
+        case .previous, .moveUp: return "k"
+        case .promote: return "\r"
+        case .shrink: return "h"
+        case .grow: return "l"
+        case .rotate, .turn: return "r"
+        case .swap: return "s"
+        case .mirror: return "m"
+        case .cycleLayout: return "t"
+        }
+    }
+
+    var menuModifiers: NSEvent.ModifierFlags {
+        modifiers & shiftKey != 0 ? [.control, .command, .shift] : [.control, .command]
+    }
+
     var label: String {
         switch self {
-        case .next: return "Nächstes Fenster · J"
-        case .previous: return "Vorheriges Fenster · K"
-        case .promote: return "Fokus zum Hauptfenster machen · Return"
-        case .shrink: return "Hauptbereich verkleinern · H"
-        case .grow: return "Hauptbereich vergrößern · L"
-        case .rotate: return "Fenster rotieren, 2. wird Hauptfenster · R"
-        case .swap: return "Fenster 1 und 2 tauschen · S"
-        case .mirror: return "Layout auf diesem Monitor spiegeln · M"
-        case .turn: return "Layout im Uhrzeigersinn drehen · ⇧R"
-        case .moveUp: return "Fenster eine Position nach vorn · ⇧K"
-        case .moveDown: return "Fenster eine Position nach hinten · ⇧J"
+        case .next: return "Nächstes Fenster"
+        case .previous: return "Vorheriges Fenster"
+        case .promote: return "Fokus zum Hauptfenster machen"
+        case .shrink: return "Hauptbereich verkleinern"
+        case .grow: return "Hauptbereich vergrößern"
+        case .rotate: return "Fenster rotieren, 2. wird Hauptfenster"
+        case .swap: return "Fenster 1 und 2 tauschen"
+        case .mirror: return "Layout spiegeln"
+        case .turn: return "Layout drehen · in drei Spalten Hauptspalte verschieben"
+        case .moveUp: return "Fenster eine Position nach vorn"
+        case .moveDown: return "Fenster eine Position nach hinten"
+        case .cycleLayout: return "Layout wechseln: Stapel, drei Spalten, drei Spalten mit 2 unten"
         }
     }
 }

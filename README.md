@@ -2,106 +2,114 @@
 
 # TilingMac
 
-**Automatisches Tiling für macOS mit einem Hauptfenster und einem Fensterstapel.**
+**Automatic tiling for macOS with a main window and a stack.**
 
-TilingMac ist eine Swift-App für die Menüleiste. Sie ordnet Standardfenster pro Monitor automatisch an. Ein einzelnes Fenster nutzt fast die gesamte Fläche. Bei mehreren Fenstern belegt das Hauptfenster standardmäßig links 60 %, die übrigen Fenster teilen sich rechts den Platz. Das Layout ist von Rivers `rivertile` inspiriert.
+TilingMac is a Swift menu bar app. It arranges standard windows on each monitor automatically. A single window fills almost the whole screen. With several windows, the main window takes 60 % on the left by default and the others share the space on the right. The layout is inspired by River's `rivertile`.
 
 ```text
 ┌───────────────────┬────────────┐
-│                   │ Fenster 2  │
-│     Hauptfenster  ├────────────┤
-│         60 %      │ Fenster 3  │
+│                   │  Window 2  │
+│    Main window    ├────────────┤
+│        60 %       │  Window 3  │
 └───────────────────┴────────────┘
 ```
 
-## Aktueller Stand
+The app's menus are in German. This README gives each German menu label with its English meaning.
 
-**0.3.1 · erstes Release.** Die App lässt sich über Homebrew installieren oder lokal aus dem Quellcode bauen. Der bisherige Praxistest lief auf einem Apple-Silicon-Mac mit macOS 27 und drei Bildschirmen. Das Projekt zielt auf macOS 13 oder neuer.
+## Status
 
-- **Zehn Arbeitsflächen** mit einer klickbaren Anzeige. **1**, **2** und **3** bleiben sichtbar, weitere Zahlen erscheinen, sobald die jeweilige Arbeitsfläche aktiv oder belegt ist.
-- **Layouts pro Monitor und Arbeitsfläche.** Hauptfenster, Verhältnis, Rotation, Spiegelung und Reihenfolge lassen sich ändern.
-- **Immer als Hauptfenster.** Regeln legen fest, welche Fenster beim Öffnen in die Hauptkachel kommen, etwa der Teams-Call. Eine Regel gilt für eine App und optional für Fenstertitel, die einen Text enthalten oder nicht enthalten. Die Regel geht dabei vor den gespeicherten Rang, auch nach einem Neustart von TilingMac. Solange das Fenster offen bleibt, lässt es sich wie gewohnt umsortieren.
-- **Native Tabs** (etwa im Terminal) behalten beim Wechsel den Platz und die Arbeitsfläche ihres Fensters.
-- **Schwebende Apps.** Die Ausnahmeliste beginnt mit den Systemeinstellungen und SonicWall Mobile Connect und lässt sich im Menü bearbeiten.
-- **Lokale Wiederherstellung.** TilingMac speichert die aktive Arbeitsfläche, Fensterzuordnungen und Layouts. Beim erneuten Öffnen einer App dient ihre letzte Zuordnung als Ersatz, falls TilingMac das Fenster nicht wiedererkennt.
-- **Schnelle Wechsel.** TilingMac parkt Fenster inaktiver Arbeitsflächen außerhalb der nutzbaren Bildschirmfläche und holt sie beim Wechsel zurück. In einem lokalen Test erkannte die App die Fenster der Zielarbeitsfläche nach rund 150–165 ms ab Beginn der Fensterbewegungen.
+**0.3.1 · first release.** Install it with Homebrew or build it from source. It has been used daily on an Apple silicon Mac with macOS 27 and three displays. The project targets macOS 13 or later.
 
-### Bekannte Einschränkungen
+- **Ten workspaces** with a clickable indicator in the menu bar. **1**, **2** and **3** are always shown; other numbers appear while their workspace is active or holds windows.
+- **Layouts per monitor and workspace.** Main window, ratio, rotation, mirroring and order can all be changed.
+- **Always as main window** (*Immer als Hauptfenster*). Rules decide which windows take the main tile when they appear, such as a Teams call. A rule applies to one app and optionally to window titles that contain, or do not contain, some text. A rule wins over the saved position, also after TilingMac restarts. While the window stays open you can move it around as usual.
+- **Native tabs** (for example in Terminal) keep their window's place and workspace when you switch tabs.
+- **Floating apps** (*Schwebende Apps*). The exception list starts with System Settings and SonicWall Mobile Connect and can be edited in the menu.
+- **Local restore.** TilingMac saves the active workspace, window assignments and layouts. When an app is reopened and TilingMac cannot recognise its window, the app's last assignment is used.
+- **Fast switching.** TilingMac parks the windows of inactive workspaces outside the usable screen area and brings them back when you switch. In a local test, the windows of the target workspace were in place about 150–165 ms after they started moving.
 
-- Einzelne Tastenkürzel funktionieren noch nicht zuverlässig. Welche Kombinationen und Apps betroffen sind, wird in [GitHub-Issue #1](https://github.com/tissanr/tiling-mac/issues/1) erfasst. `⌘` plus Zahl ist absichtlich systemweit belegt und kann etwa die Tab-Auswahl im Browser übernehmen.
-- Mission Control zeigt die Fenster klein, weil die geparkten Fenster der anderen Arbeitsflächen mit angeordnet werden. Abhilfe schafft **Systemeinstellungen → Schreibtisch & Dock → Mission Control → Fenster nach Programm gruppieren**.
-- Die Arbeitsflächen sind virtuell und liegen innerhalb eines macOS-Schreibtischs. Am Bildschirmrand kann beim Parken je nach Fenster und Monitoranordnung ein schmaler Rand sichtbar bleiben.
-- Dialoge und native Vollbildfenster bleiben frei. Apps können Mindestgrößen erzwingen. Ist ein Fenster größer als seine Kachel, meldet das Menü die App. TilingMac öffnet geschlossene Apps bei der Wiederherstellung nicht automatisch.
+### Known limitations
 
-## Installation über Homebrew
+- Some global shortcuts do not work reliably yet. Affected combinations and apps are tracked in [issue #1](https://github.com/tissanr/tiling-mac/issues/1). `⌘` plus a number is taken system-wide on purpose and can override, for example, tab selection in browsers.
+- Mission Control shows windows small, because the parked windows of the other workspaces are laid out as well. Turn on **System Settings → Desktop & Dock → Mission Control → Group windows by application** to fix this.
+- Workspaces are virtual and live inside one macOS desktop. Depending on the window and the display arrangement, a thin strip of a parked window can stay visible at a screen edge.
+- Dialogs and native full-screen windows are left alone. Apps can enforce a minimum size; when a window is larger than its tile, the menu names the app. TilingMac does not reopen closed apps when it restores a workspace.
+
+## Install with Homebrew
 
 ```sh
 brew install tissanr/tap/tilingmac
 tilingmac
 ```
 
-Homebrew baut die App lokal aus dem Quellcode. Vorausgesetzt sind die Xcode Command Line Tools (`xcode-select --install`). Der erste Aufruf von `tilingmac` verlinkt die App nach `~/Applications` und startet sie. Danach findet sie sich auch über Spotlight. Für den automatischen Start TilingMac unter **Systemeinstellungen → Allgemein → Anmeldeobjekte** hinzufügen.
+Homebrew builds the app from source on your Mac. You need the Xcode Command Line Tools (`xcode-select --install`). The first run of `tilingmac` links the app into `~/Applications` and starts it; after that Spotlight finds it too. To start it at login, add TilingMac under **System Settings → General → Login Items**.
 
-Weil die App lokal und ohne Developer-ID signiert wird, verlangt macOS nach jedem Update (`brew upgrade tilingmac`) die Freigabe für die Bedienungshilfen erneut. Den alten Eintrag in der Liste dabei entfernen und TilingMac neu hinzufügen.
+Because the app is built locally without a Developer ID, macOS asks for Accessibility access again after every update (`brew upgrade tilingmac`). Remove the old entry from the list and add TilingMac again.
 
-## Lokal starten
+## Build from source
 
-Vorausgesetzt sind macOS und eine Swift-Toolchain ab 5.9 mit macOS SDK. Im Projektordner ausführen.
+You need macOS and a Swift 5.9 or later toolchain with the macOS SDK. Run in the project folder:
 
 ```sh
 make app
 open .build/TilingMac.app
 ```
 
-Alternativ kopiert `make install` die App nach `~/Applications` (anderer Ort über `make install INSTALL_DIR=…`). Danach nur noch diese Kopie starten. Weil sich der Pfad ändert, muss die Freigabe für die Bedienungshilfen einmal neu erteilt werden.
+Or let `make install` copy the app to `~/Applications` (choose another place with `make install INSTALL_DIR=…`), and from then on start only that copy. Because the path changes, Accessibility access has to be granted once more.
 
-Beim ersten Start **TilingMac** unter **Systemeinstellungen → Datenschutz & Sicherheit** für die Bedienungshilfen freigeben. In macOS 27 liegt der Schalter unter **Gerätesteuerung und Datenzugriff**. Das Menü von TilingMac bietet den direkten Einstieg **Freigabeeinstellungen öffnen**. Falls die Zahlenleiste fehlt, unter **Systemeinstellungen → Menüleiste** prüfen, ob TilingMac eingeblendet ist.
+On first launch, allow **TilingMac** under **System Settings → Privacy & Security → Accessibility**. The TilingMac menu links there directly with **Freigabeeinstellungen öffnen** (open access settings). If the numbers do not show up in the menu bar, check under **System Settings → Menu Bar** that TilingMac is allowed to appear.
 
-Ein **Linksklick** auf eine Zahl wechselt die Arbeitsfläche. Ein **Rechtsklick** öffnet das Menü mit dem Status, der Monitorauswahl zum Spiegeln, den **Schwebenden Apps**, **Immer als Hauptfenster**, dem **Fensterabstand** und **Tiling pausieren**. Der Fensterabstand gilt zwischen den Fenstern und zum Bildschirmrand. Wählbar sind 0, 3, 7, 12, 16 und 24 pt oder ein eigener Wert bis 64 pt, Standard sind 7 pt. Unter **Immer als Hauptfenster → Regel für das aktive Fenster …** entsteht eine Regel für das Fenster im Vordergrund. Der Dialog zeigt dessen Titel und bietet „Titel enthält“, „Titel enthält nicht“ oder „Alle Fenster der App“. Für Teams-Calls passt etwa „Titel enthält nicht“ mit einem Text, der nur im Titel des Teams-Hauptfensters steht. Im pausierten Zustand gibt TilingMac seine globalen Kürzel frei und holt die Fenster aller Arbeitsflächen zurück auf den Bildschirm. Beim Fortsetzen werden sie wieder ihren Arbeitsflächen zugeordnet.
+## Using it
 
-## Tastenkürzel
+**Left-click** a number to switch workspaces. **Right-click** opens the menu with the status, mirroring per monitor, **Schwebende Apps** (floating apps), **Immer als Hauptfenster** (always as main window), **Fensterabstand** (window gap) and **Tiling pausieren** (pause tiling).
 
-| Kürzel | Aktion |
+- **Window gap** applies between windows and to the screen edge. Choose 0, 3, 7, 12, 16 or 24 pt, or a custom value up to 64 pt. The default is 7 pt.
+- **Always as main window → Regel für das aktive Fenster …** (rule for the active window) creates a rule for the window in front. The dialog shows its title and offers *Titel enthält* (title contains), *Titel enthält nicht* (title does not contain) or *Alle Fenster der App* (all of the app's windows). For Teams calls, *title does not contain* with text that only appears in the title of the main Teams window works well.
+- **Paused**, TilingMac releases its global shortcuts and brings the windows of all workspaces back onto the screen. When you resume, they go back to their workspaces.
+
+## Shortcuts
+
+| Shortcut | Action |
 | --- | --- |
-| `⌘1` bis `⌘0` | Arbeitsfläche wechseln |
-| `⌥⌘1` bis `⌥⌘0` | Aktives Fenster verschieben und zur Zielarbeitsfläche wechseln |
-| `⌃⌘J` / `⌃⌘K` | Nächstes oder vorheriges Fenster fokussieren |
-| `⌃⌘Return` | Fokussiertes Fenster zum Hauptfenster machen |
-| `⌃⌘⇧K` / `⌃⌘⇧J` | Fokussiertes Fenster eine Position nach vorn (Richtung Hauptfenster) oder nach hinten verschieben |
-| `⌃⌘H` / `⌃⌘L` | Hauptbereich um fünf Prozentpunkte verkleinern oder vergrößern |
-| `⌃⌘R` | Fenster rotieren: Das zweite Fenster wird Hauptfenster, die übrigen rücken nach, das bisherige Hauptfenster kommt ans Ende |
-| `⌃⌘⇧R` | Layout drehen: im Stapel den Hauptbereich nach links, oben, rechts, unten; in drei Spalten die Hauptspalte nach links, Mitte, rechts |
-| `⌃⌘S` | Die ersten beiden gekachelten Fenster tauschen |
-| `⌃⌘M` | Hauptbereich auf die gegenüberliegende Seite spiegeln (in drei Spalten: links und rechts tauschen) |
-| `⌃⌘T` | Layout wechseln: Stapel, drei Spalten, drei Spalten mit Fenster 2 unter dem Hauptfenster |
+| `⌘1` to `⌘0` | Switch workspace |
+| `⌥⌘1` to `⌥⌘0` | Move the active window and switch to that workspace |
+| `⌃⌘J` / `⌃⌘K` | Focus the next or previous window |
+| `⌃⌘Return` | Make the focused window the main window |
+| `⌃⌘⇧K` / `⌃⌘⇧J` | Move the focused window one place forward (towards the main window) or back |
+| `⌃⌘H` / `⌃⌘L` | Shrink or grow the main area by five percentage points |
+| `⌃⌘R` | Rotate windows: window 2 becomes the main window, the others move up, the old main window goes last |
+| `⌃⌘⇧R` | Turn the layout: in the stack, the main area moves left, top, right, bottom; in three columns, the main column moves left, middle, right |
+| `⌃⌘S` | Swap the first two tiled windows |
+| `⌃⌘M` | Mirror the main area to the other side (in three columns: swap left and right) |
+| `⌃⌘T` | Switch layout: stack, three columns, three columns with window 2 below the main window |
 
-**Layouts.** `⌃⌘T` schaltet pro Monitor durch drei Layouts, angelehnt an bekannte Tiling-Window-Manager:
+**Layouts.** `⌃⌘T` cycles each monitor through three layouts modelled on well-known tiling window managers:
 
-- *Stapel* (Standard, wie `rivertile` oder xmonads `Tall`): Hauptfenster auf einer Seite, die übrigen daneben gestapelt. `⌃⌘⇧R` dreht den Hauptbereich nach links, oben, rechts oder unten, `⌃⌘M` spiegelt ihn.
-- *Drei Spalten* (wie xmonads `ThreeColMid`/`ThreeCol`, Amethysts „3Column Middle/Left/Right“, dwms `centeredmaster`): Hauptfenster in einer Spalte, die übrigen verteilt auf die beiden anderen, die Spalte neben dem Hauptfenster zuerst. `⌃⌘⇧R` schiebt die Hauptspalte von links über die Mitte nach rechts, `⌃⌘M` tauscht links und rechts.
-- *Drei Spalten mit 2 unten*: wie *Drei Spalten*, aber Fenster 2 liegt als flaches, breites Fenster unter dem Hauptfenster (30 % der Spaltenhöhe). Das greift ab vier Fenstern, damit keine Seitenspalte leer bleibt.
+- *Stack* (default, like `rivertile` or xmonad's `Tall`): the main window on one side, the others stacked beside it. `⌃⌘⇧R` turns the main area to the left, top, right or bottom; `⌃⌘M` mirrors it.
+- *Three columns* (like xmonad's `ThreeColMid`/`ThreeCol`, Amethyst's "3Column Middle/Left/Right", dwm's `centeredmaster`): the main window in one column, the others spread over the other two, filling the column next to the main window first. `⌃⌘⇧R` moves the main column from left through middle to right; `⌃⌘M` swaps left and right.
+- *Three columns, 2 below*: like *three columns*, but window 2 sits as a flat, wide window under the main window (30 % of the column height). It applies from four windows on, so no side column stays empty.
 
-`⌃⌘H` / `⌃⌘L` ändern die Breite des Hauptbereichs. Bei nur zwei Fenstern gilt immer der Stapel. Das Layout wird pro Monitor und Arbeitsfläche gespeichert.
+`⌃⌘H` / `⌃⌘L` change the width of the main area. With only two windows the stack is always used. The layout is saved per monitor and workspace.
 
-Layout-Kürzel wirken auf dem Monitor des fokussierten Fensters. Wenn kein verwaltetes Fenster fokussiert ist, gilt der Monitor unter dem Mauszeiger. Das Menü meldet Kombinationen, die macOS bei der Registrierung abgelehnt hat.
+Layout shortcuts act on the monitor of the focused window. If no managed window has focus, they act on the monitor under the pointer. The menu reports combinations that macOS refused to register.
 
-## Entwicklung
+## Development
 
 ```sh
 swift test
 ```
 
-`Sources/TilingLayout` enthält die Layoutberechnung und die Geometrie für das Parken von Fenstern. `Sources/TilingMac` enthält die Fenstersteuerung über die macOS-Bedienungshilfen, die Menüleiste, globale Tastenkürzel und den lokal gespeicherten Arbeitsflächenzustand.
+`Sources/TilingLayout` holds the layout maths and the geometry for parking windows. `Sources/TilingMac` holds window control through the macOS Accessibility API, the menu bar, global shortcuts and the saved workspace state.
 
-`make app` signiert lokale Builds standardmäßig ad hoc. Für eine wiederverwendbare Signatur kann eine vorhandene Codesignatur-Identität in `.signing.local.mk` mit `SIGN_IDENTITY := Name des Zertifikats` hinterlegt oder über `make app SIGN_IDENTITY="Name des Zertifikats"` gewählt werden. Ein Wechsel von Ad-hoc-Signatur zu einem Zertifikat kann eine neue Freigabe der Bedienungshilfen erfordern.
+`make app` signs local builds ad hoc by default. For a stable signature, put an existing code signing identity in `.signing.local.mk` as `SIGN_IDENTITY := certificate name`, or pass `make app SIGN_IDENTITY="certificate name"`. Switching from an ad hoc signature to a certificate may require granting Accessibility access again.
 
-## Release erstellen
+## Making a release
 
-1. Version in `AppInfo.plist` erhöhen (`CFBundleShortVersionString` und `CFBundleVersion`).
-2. Das Icon entsteht aus `scripts/make-icon.swift`. Nach Änderungen daran `make icon` ausführen und `Resources/` mit committen.
-3. Auf `main` taggen und das Release anlegen: `git tag v0.3.1 && git push origin v0.3.1`, dann `gh release create v0.3.1`.
-4. Im Tap [`tissanr/homebrew-tap`](https://github.com/tissanr/homebrew-tap) in `Formula/tilingmac.rb` die URL des Tag-Archivs und dessen SHA-256 eintragen (`curl -sL <url> | shasum -a 256`).
+1. Raise the version in `AppInfo.plist` (`CFBundleShortVersionString` and `CFBundleVersion`).
+2. The icon is drawn by `scripts/make-icon.swift`. After changing it, run `make icon` and commit `Resources/`.
+3. Tag `main` and create the release: `git tag v0.3.1 && git push origin v0.3.1`, then `gh release create v0.3.1`.
+4. In the tap [`tissanr/homebrew-tap`](https://github.com/tissanr/homebrew-tap), put the tag archive's URL and its SHA-256 into `Formula/tilingmac.rb` (`curl -sL <url> | shasum -a 256`).
 
-## Lizenz
+## License
 
-MIT, siehe [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).

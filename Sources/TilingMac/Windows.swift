@@ -169,7 +169,7 @@ struct ManagedWindow {
         let first = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPosition)
         let second = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axSize)
         guard var actual = element.frame else {
-            Self.logger.error("\(self.label, privacy: .public): Rahmen nach dem Verschieben nicht lesbar")
+            Self.logger.error("\(self.label, privacy: .public): frame unreadable after moving")
             return true
         }
         // macOS ignores a smaller height while the window reaches past the bottom of the screen.
@@ -185,18 +185,18 @@ struct ManagedWindow {
         }
         if !actual.isClose(to: target, tolerance: 2) {
             Self.logger.notice("""
-                \(self.label, privacy: .public): Kachel \(Self.describe(target), privacy: .public), \
-                erhalten \(Self.describe(actual), privacy: .public), vorher \(Self.describe(self.frame), privacy: .public), \
-                AX Größe \(resize.rawValue, privacy: .public)/\(second.rawValue, privacy: .public), \
-                Position \(first.rawValue, privacy: .public), \
-                Größe änderbar \(self.element.isSettable(kAXSizeAttribute), privacy: .public), \
+                \(self.label, privacy: .public): tile \(Self.describe(target), privacy: .public), \
+                got \(Self.describe(actual), privacy: .public), before \(Self.describe(self.frame), privacy: .public), \
+                AX size \(resize.rawValue, privacy: .public)/\(second.rawValue, privacy: .public), \
+                position \(first.rawValue, privacy: .public), \
+                size settable \(self.element.isSettable(kAXSizeAttribute), privacy: .public), \
                 EnhancedUI \(enhanced, privacy: .public)
                 """)
             // Some apps (e.g. Electron) apply a resize asynchronously; record where the window ends up.
             let element = element, label = label
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 guard let later = element.frame else { return }
-                Self.logger.notice("\(label, privacy: .public): nach 0,5 s \(Self.describe(later), privacy: .public)")
+                Self.logger.notice("\(label, privacy: .public): after 0.5 s \(Self.describe(later), privacy: .public)")
             }
         }
         // Apps that size in steps (Terminal rounds to whole text lines) overshoot slightly.

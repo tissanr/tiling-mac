@@ -33,14 +33,6 @@ public struct MainWindowRule: Codable, Equatable, Hashable {
         }
     }
 
-    public var summary: String {
-        switch match {
-        case .any: return "\(appName): alle Fenster"
-        case .contains: return "\(appName): Titel enthält „\(text)“"
-        case .excludes: return "\(appName): Titel enthält nicht „\(text)“"
-        }
-    }
-
     /// Moves the windows that just appeared and match a rule to the front, keeping their order.
     public static func promoted<T: Equatable>(_ order: [T], arrivals: [T], isMain: (T) -> Bool) -> [T] {
         let front = arrivals.filter { order.contains($0) && isMain($0) }

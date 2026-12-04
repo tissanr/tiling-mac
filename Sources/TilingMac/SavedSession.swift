@@ -39,7 +39,7 @@ struct SavedSession: Codable, Equatable {
             // Keep the unreadable data instead of overwriting it with the next save.
             UserDefaults.standard.set(data, forKey: unreadableKey)
             Logger(subsystem: "local.tilingmac.app", category: "Session").error(
-                "Gespeicherte Arbeitsflächen nicht lesbar, Sicherung unter \(unreadableKey, privacy: .public): \(String(describing: error), privacy: .public)"
+                "Saved workspaces unreadable, backup under \(unreadableKey, privacy: .public): \(String(describing: error), privacy: .public)"
             )
             return Self()
         }

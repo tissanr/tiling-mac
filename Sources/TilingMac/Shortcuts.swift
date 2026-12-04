@@ -47,18 +47,18 @@ enum Shortcut: UInt32, CaseIterable {
 
     var label: String {
         switch self {
-        case .next: return "Nächstes Fenster"
-        case .previous: return "Vorheriges Fenster"
-        case .promote: return "Fokus zum Hauptfenster machen"
-        case .shrink: return "Hauptbereich verkleinern"
-        case .grow: return "Hauptbereich vergrößern"
-        case .rotate: return "Fenster rotieren, 2. wird Hauptfenster"
-        case .swap: return "Fenster 1 und 2 tauschen"
-        case .mirror: return "Layout spiegeln"
-        case .turn: return "Layout drehen · in drei Spalten Hauptspalte verschieben"
-        case .moveUp: return "Fenster eine Position nach vorn"
-        case .moveDown: return "Fenster eine Position nach hinten"
-        case .cycleLayout: return "Layout wechseln: Stapel, drei Spalten, drei Spalten mit 2 unten"
+        case .next: return tr("Next window", "Nächstes Fenster")
+        case .previous: return tr("Previous window", "Vorheriges Fenster")
+        case .promote: return tr("Make focused window the main window", "Fokus zum Hauptfenster machen")
+        case .shrink: return tr("Shrink main area", "Hauptbereich verkleinern")
+        case .grow: return tr("Grow main area", "Hauptbereich vergrößern")
+        case .rotate: return tr("Rotate windows, 2nd becomes main", "Fenster rotieren, 2. wird Hauptfenster")
+        case .swap: return tr("Swap windows 1 and 2", "Fenster 1 und 2 tauschen")
+        case .mirror: return tr("Mirror layout", "Layout spiegeln")
+        case .turn: return tr("Turn layout · move main column in three columns", "Layout drehen · in drei Spalten Hauptspalte verschieben")
+        case .moveUp: return tr("Move window forward", "Fenster eine Position nach vorn")
+        case .moveDown: return tr("Move window back", "Fenster eine Position nach hinten")
+        case .cycleLayout: return tr("Switch layout: stack, three columns, three columns with 2 below", "Layout wechseln: Stapel, drei Spalten, drei Spalten mit 2 unten")
         }
     }
 }

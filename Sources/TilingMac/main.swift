@@ -78,21 +78,21 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     }()
     private static let floatingAppsKey = "floatingApps"
     private static let defaultFloatingApps = [
-        "com.apple.systempreferences": "Systemeinstellungen",
+        "com.apple.systempreferences": tr("System Settings", "Systemeinstellungen"),
         "com.sonicwall.sonicwall-mobile-connect": "SonicWall Mobile Connect",
     ]
     private var floatingApps = UserDefaults.standard.dictionary(forKey: floatingAppsKey) as? [String: String]
         ?? defaultFloatingApps
     private var floatingAppsChanged = false
     private var workspaceMenuItems: [NSMenuItem] = []
-    private let workspaceShortcutLabel = "⌥⌘1–0 Verschieben · ⌘1–0 Wechseln"
+    private let workspaceShortcutLabel = tr("⌥⌘1–0 Move · ⌘1–0 Switch", "⌥⌘1–0 Verschieben · ⌘1–0 Wechseln")
     private let workspaceHelp = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private var layoutItems: [Shortcut: NSMenuItem] = [:]
-    private let statusLine = NSMenuItem(title: "TilingMac startet …", action: nil, keyEquivalent: "")
+    private let statusLine = NSMenuItem(title: tr("TilingMac is starting …", "TilingMac startet …"), action: nil, keyEquivalent: "")
     private let issueLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let retileItem = NSMenuItem(title: "Jetzt neu anordnen", action: #selector(retileAll), keyEquivalent: "")
-    private let pauseItem = NSMenuItem(title: "Tiling pausieren", action: #selector(togglePause), keyEquivalent: "")
-    private let accessItem = NSMenuItem(title: "Freigabeeinstellungen öffnen", action: #selector(openAccessSettings), keyEquivalent: "")
+    private let retileItem = NSMenuItem(title: tr("Retile now", "Jetzt neu anordnen"), action: #selector(retileAll), keyEquivalent: "")
+    private let pauseItem = NSMenuItem(title: tr("Pause tiling", "Tiling pausieren"), action: #selector(togglePause), keyEquivalent: "")
+    private let accessItem = NSMenuItem(title: tr("Open Accessibility settings", "Freigabeeinstellungen öffnen"), action: #selector(openAccessSettings), keyEquivalent: "")
     private let logger = Logger(subsystem: "local.tilingmac.app", category: "Layout")
     private var paused = false
     private var settleUntil: TimeInterval = 0
@@ -153,29 +153,29 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             menu.addItem(entry)
         }
         let workspaceSubmenu = NSMenu()
-        let workspaceEntry = NSMenuItem(title: "Arbeitsfläche wechseln", action: nil, keyEquivalent: "")
+        let workspaceEntry = NSMenuItem(title: tr("Switch workspace", "Arbeitsfläche wechseln"), action: nil, keyEquivalent: "")
         workspaceEntry.submenu = workspaceSubmenu
         for number in WorkspaceCommand.numbers {
-            let entry = NSMenuItem(title: "Arbeitsfläche \(number)", action: #selector(selectWorkspace), keyEquivalent: "")
+            let entry = NSMenuItem(title: tr("Workspace \(number)", "Arbeitsfläche \(number)"), action: #selector(selectWorkspace), keyEquivalent: "")
             entry.target = self
             entry.tag = number
             workspaceSubmenu.addItem(entry)
             workspaceMenuItems.append(entry)
         }
         menu.addItem(workspaceEntry)
-        let floatingEntry = NSMenuItem(title: "Schwebende Apps", action: nil, keyEquivalent: "")
+        let floatingEntry = NSMenuItem(title: tr("Floating apps", "Schwebende Apps"), action: nil, keyEquivalent: "")
         floatingEntry.submenu = floatingAppsMenu
         rebuildFloatingAppsMenu()
         menu.addItem(floatingEntry)
-        let mirrorEntry = NSMenuItem(title: "Layout auf Monitor spiegeln", action: nil, keyEquivalent: "")
+        let mirrorEntry = NSMenuItem(title: tr("Mirror layout on monitor", "Layout auf Monitor spiegeln"), action: nil, keyEquivalent: "")
         mirrorMenu.autoenablesItems = false
         mirrorEntry.submenu = mirrorMenu
         menu.addItem(mirrorEntry)
-        let mainRulesEntry = NSMenuItem(title: "Immer als Hauptfenster", action: nil, keyEquivalent: "")
+        let mainRulesEntry = NSMenuItem(title: tr("Always as main window", "Immer als Hauptfenster"), action: nil, keyEquivalent: "")
         mainRulesEntry.submenu = mainRulesMenu
         rebuildMainRulesMenu()
         menu.addItem(mainRulesEntry)
-        let gapEntry = NSMenuItem(title: "Fensterabstand", action: nil, keyEquivalent: "")
+        let gapEntry = NSMenuItem(title: tr("Window gap", "Fensterabstand"), action: nil, keyEquivalent: "")
         gapEntry.submenu = gapMenu
         rebuildGapMenu()
         menu.addItem(gapEntry)
@@ -184,7 +184,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         workspaceHelp.title = workspaceShortcutLabel
         workspaceHelp.isEnabled = false
         menu.addItem(workspaceHelp)
-        let help = NSMenuItem(title: "Tastenkürzel", action: nil, keyEquivalent: "")
+        let help = NSMenuItem(title: tr("Shortcuts", "Tastenkürzel"), action: nil, keyEquivalent: "")
         help.isEnabled = false
         menu.addItem(help)
         for shortcut in Shortcut.allCases {
@@ -196,7 +196,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             layoutItems[shortcut] = entry
         }
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "TilingMac beenden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        let quit = NSMenuItem(title: tr("Quit TilingMac", "TilingMac beenden"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
         menu.addItem(quit)
 
@@ -213,7 +213,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             item.isVisible = true
             if item.isVisible { UserDefaults.standard.set(true, forKey: visibilityRestored) }
         }
-        logger.notice("Menüleisteneintrag \(button.title, privacy: .public), eingeblendet: \(item.isVisible, privacy: .public)")
+        logger.notice("Menu bar item \(button.title, privacy: .public), visible: \(item.isVisible, privacy: .public)")
     }
 
     private func updateMirrorMenu() {
@@ -265,7 +265,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         for (bundleID, name) in apps {
             let entry = NSMenuItem(title: name, action: nil, keyEquivalent: "")
             let actions = NSMenu()
-            let remove = NSMenuItem(title: "Wieder ins Tiling aufnehmen", action: #selector(removeFloatingApp), keyEquivalent: "")
+            let remove = NSMenuItem(title: tr("Tile again", "Wieder ins Tiling aufnehmen"), action: #selector(removeFloatingApp), keyEquivalent: "")
             remove.target = self
             remove.representedObject = bundleID
             actions.addItem(remove)
@@ -274,10 +274,10 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         }
         if !apps.isEmpty { floatingAppsMenu.addItem(.separator()) }
 
-        let add = NSMenuItem(title: "App hinzufügen …", action: #selector(addFloatingApp), keyEquivalent: "")
+        let add = NSMenuItem(title: tr("Add app …", "App hinzufügen …"), action: #selector(addFloatingApp), keyEquivalent: "")
         add.target = self
         floatingAppsMenu.addItem(add)
-        let reset = NSMenuItem(title: "Standardliste wiederherstellen", action: #selector(resetFloatingApps), keyEquivalent: "")
+        let reset = NSMenuItem(title: tr("Restore default list", "Standardliste wiederherstellen"), action: #selector(resetFloatingApps), keyEquivalent: "")
         reset.target = self
         reset.isEnabled = floatingApps != Self.defaultFloatingApps
         floatingAppsMenu.addItem(reset)
@@ -287,9 +287,9 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         mainRulesMenu.removeAllItems()
         mainRulesMenu.autoenablesItems = false
         for (index, rule) in mainRules.enumerated() {
-            let entry = NSMenuItem(title: rule.summary, action: nil, keyEquivalent: "")
+            let entry = NSMenuItem(title: summary(of: rule), action: nil, keyEquivalent: "")
             let actions = NSMenu()
-            let remove = NSMenuItem(title: "Regel entfernen", action: #selector(removeMainRule), keyEquivalent: "")
+            let remove = NSMenuItem(title: tr("Remove rule", "Regel entfernen"), action: #selector(removeMainRule), keyEquivalent: "")
             remove.target = self
             remove.tag = index
             actions.addItem(remove)
@@ -297,7 +297,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             mainRulesMenu.addItem(entry)
         }
         if !mainRules.isEmpty { mainRulesMenu.addItem(.separator()) }
-        let add = NSMenuItem(title: "Regel für das aktive Fenster …", action: #selector(addMainRule), keyEquivalent: "")
+        let add = NSMenuItem(title: tr("Rule for the active window …", "Regel für das aktive Fenster …"), action: #selector(addMainRule), keyEquivalent: "")
         add.target = self
         mainRulesMenu.addItem(add)
     }
@@ -305,26 +305,30 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     /// Asks how windows like the focused one should be recognised and adds a rule for them.
     @objc private func addMainRule() {
         guard updateWindows() != nil, let window = Windows.focused(in: windows), let app = window.appKey else {
-            reportIssue("Kein Fenster im Vordergrund, für das eine Regel angelegt werden kann.")
+            reportIssue(tr("No window in front to create a rule for.", "Kein Fenster im Vordergrund, für das eine Regel angelegt werden kann."))
             return
         }
         let appName = window.app.localizedName ?? app
         let title = window.title ?? ""
         let alert = NSAlert()
-        alert.messageText = "\(appName) immer als Hauptfenster"
-        alert.informativeText = "Passende Fenster kommen beim Öffnen in die Hauptkachel.\n\n"
-            + "Titel des aktiven Fensters:\n\(title.isEmpty ? "(ohne Titel)" : title)"
+        alert.messageText = tr("Always show \(appName) as main window", "\(appName) immer als Hauptfenster")
+        alert.informativeText = tr("Matching windows take the main tile when they appear.", "Passende Fenster kommen beim Öffnen in die Hauptkachel.")
+            + "\n\n" + tr("Title of the active window:", "Titel des aktiven Fensters:") + "\n"
+            + (title.isEmpty ? tr("(untitled)", "(ohne Titel)") : title)
         let choice = NSPopUpButton(frame: NSRect(x: 0, y: 30, width: 300, height: 26), pullsDown: false)
-        choice.addItems(withTitles: ["Titel enthält", "Titel enthält nicht", "Alle Fenster der App"])
+        choice.addItems(withTitles: [
+            tr("Title contains", "Titel enthält"), tr("Title does not contain", "Titel enthält nicht"),
+            tr("All windows of the app", "Alle Fenster der App"),
+        ])
         let field = NSTextField(string: title)
         field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
-        field.placeholderString = "Text im Fenstertitel"
+        field.placeholderString = tr("Text in the window title", "Text im Fenstertitel")
         let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 56))
         accessory.addSubview(choice)
         accessory.addSubview(field)
         alert.accessoryView = accessory
-        alert.addButton(withTitle: "Regel anlegen")
-        alert.addButton(withTitle: "Abbrechen")
+        alert.addButton(withTitle: tr("Add rule", "Regel anlegen"))
+        alert.addButton(withTitle: tr("Cancel", "Abbrechen"))
         alert.window.initialFirstResponder = field
         if #available(macOS 14, *) {
             NSApp.activate()
@@ -345,6 +349,15 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         guard mainRules.indices.contains(item.tag) else { return }
         mainRules.remove(at: item.tag)
         saveMainRules()
+    }
+
+    private func summary(of rule: MainWindowRule) -> String {
+        switch rule.match {
+        case .any: return tr("\(rule.appName): all windows", "\(rule.appName): alle Fenster")
+        case .contains: return tr("\(rule.appName): title contains “\(rule.text)”", "\(rule.appName): Titel enthält „\(rule.text)“")
+        case .excludes:
+            return tr("\(rule.appName): title does not contain “\(rule.text)”", "\(rule.appName): Titel enthält nicht „\(rule.text)“")
+        }
     }
 
     private func saveMainRules() {
@@ -380,7 +393,9 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             gapMenu.addItem(entry)
         }
         gapMenu.addItem(.separator())
-        let custom = Self.gapPresets.contains(gap) ? "Eigener Wert …" : "Eigener Wert (\(Int(gap)) pt) …"
+        let custom = Self.gapPresets.contains(gap)
+            ? tr("Custom …", "Eigener Wert …")
+            : tr("Custom (\(Int(gap)) pt) …", "Eigener Wert (\(Int(gap)) pt) …")
         let entry = NSMenuItem(title: custom, action: #selector(enterGap), keyEquivalent: "")
         entry.target = self
         entry.state = Self.gapPresets.contains(gap) ? .off : .on
@@ -394,8 +409,9 @@ final class TilingApp: NSObject, NSApplicationDelegate {
 
     @objc private func enterGap() {
         let alert = NSAlert()
-        alert.messageText = "Fensterabstand"
-        alert.informativeText = "Abstand zwischen den Fenstern und zum Bildschirmrand in Punkten "
+        alert.messageText = tr("Window gap", "Fensterabstand")
+        alert.informativeText = tr("Space between windows and to the screen edge in points ",
+                                   "Abstand zwischen den Fenstern und zum Bildschirmrand in Punkten ")
             + "(\(Int(Layout.gapRange.lowerBound))–\(Int(Layout.gapRange.upperBound)))."
         let field = NSTextField(string: "\(Int(gap))")
         field.frame = NSRect(x: 0, y: 0, width: 80, height: 24)
@@ -405,8 +421,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         formatter.maximum = NSNumber(value: Double(Layout.gapRange.upperBound))
         field.formatter = formatter
         alert.accessoryView = field
-        alert.addButton(withTitle: "Übernehmen")
-        alert.addButton(withTitle: "Abbrechen")
+        alert.addButton(withTitle: tr("Apply", "Übernehmen"))
+        alert.addButton(withTitle: tr("Cancel", "Abbrechen"))
         alert.window.initialFirstResponder = field
         if #available(macOS 14, *) {
             NSApp.activate()
@@ -426,8 +442,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
 
     @objc private func addFloatingApp() {
         let panel = NSOpenPanel()
-        panel.title = "Schwebende App auswählen"
-        panel.prompt = "Hinzufügen"
+        panel.title = tr("Choose a floating app", "Schwebende App auswählen")
+        panel.prompt = tr("Add", "Hinzufügen")
         panel.allowedContentTypes = [.application]
         panel.canChooseDirectories = false
         panel.directoryURL = FileManager.default.urls(for: .applicationDirectory, in: .localDomainMask).first
@@ -491,7 +507,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             button.title = numbers
             button.attributedTitle = title
         }
-        let label = "Arbeitsfläche \(activeWorkspace) aktiv · \(statusLine.title)"
+        let label = tr("Workspace \(activeWorkspace) active", "Arbeitsfläche \(activeWorkspace) aktiv") + " · \(statusLine.title)"
         button.setAccessibilityLabel(label)
         button.toolTip = label
         for item in workspaceMenuItems { item.state = item.tag == activeWorkspace ? .on : .off }
@@ -515,7 +531,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             // Workspaces cannot be switched while paused, so every window has to be reachable.
             // On resume, windows that belong to another workspace are parked again.
             let failed = restoreAllParkedWindows(on: Display.connected())
-            reportIssue(failed > 0 ? "\(failed) Fenster ließen sich nicht einblenden." : nil)
+            reportIssue(failed > 0 ? tr("\(failed) windows could not be shown.", "\(failed) Fenster ließen sich nicht einblenden.") : nil)
         }
         refresh(force: !paused)
     }
@@ -541,17 +557,17 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private func updateWindows(followActivation: Bool = false) -> Set<CGDirectDisplayID>? {
         let trusted = AXIsProcessTrusted()
         accessItem.isHidden = trusted
-        pauseItem.title = paused ? "Tiling fortsetzen" : "Tiling pausieren"
+        pauseItem.title = paused ? tr("Resume tiling", "Tiling fortsetzen") : tr("Pause tiling", "Tiling pausieren")
         pauseItem.isEnabled = trusted
         retileItem.isEnabled = trusted && !paused
         updateShortcuts(enabled: trusted && !paused)
 
         guard trusted else {
-            report("Freigabe für Bedienungshilfen fehlt")
+            report(tr("Accessibility access is missing", "Freigabe für Bedienungshilfen fehlt"))
             return nil
         }
         guard !paused else {
-            report("Automatische Anordnung pausiert")
+            report(tr("Tiling is paused", "Automatische Anordnung pausiert"))
             return nil
         }
 
@@ -563,7 +579,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             return nil
         }
         guard let scanned = Windows.visible(on: connected) else {
-            report("Bildschirme oder Fensterliste gerade nicht verfügbar")
+            report(tr("Displays or window list not available right now", "Bildschirme oder Fensterliste gerade nicht verfügbar"))
             return nil
         }
         for number in Array(workspaces.keys) {
@@ -585,7 +601,9 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         let revealedIDs = Set(revealed.map { $0.window.id })
         let visible = onscreen.filter { !revealedIDs.contains($0.id) }
         let count = visible.count
-        let label = count > 0 ? "\(count) Fenster erkannt" : "Keine geeigneten Fenster erkannt"
+        let label = count > 0
+            ? tr("\(count) \(count == 1 ? "window" : "windows") found", "\(count) Fenster erkannt")
+            : tr("No suitable windows found", "Keine geeigneten Fenster erkannt")
         displays = connected
         windows = visible
         for window in returningWindows {
@@ -703,7 +721,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
                let predecessorIndex = windowRecords[vanishedTabs[position].key]?.index {
                 session.windows[index].placement = session.windows[predecessorIndex].placement
                 tabSuccessors[predecessor] = original.id
-                logger.notice("Tab-Wechsel: #\(predecessor) → #\(original.id) übernimmt dessen Platz")
+                logger.notice("Tab switch: #\(predecessor) → #\(original.id) takes its place")
                 vanishedTabs.remove(at: position)
                 isTabSwitch = true
             }
@@ -734,7 +752,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
                             // Give up so the window stays where the app allows it and can be dragged away.
                             pendingMonitors.remove(index)
                             monitorAttempts[index] = nil
-                            logger.notice("Fenster ließ sich nicht auf seinen gespeicherten Monitor verschieben")
+                            logger.notice("Window could not be moved to its saved monitor")
                         }
                     }
                 }
@@ -820,7 +838,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             try session.save()
             lastSavedSession = session
         } catch {
-            logger.error("Arbeitsflächen konnten nicht gespeichert werden: \(error.localizedDescription, privacy: .public)")
+            logger.error("Workspaces could not be saved: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -884,7 +902,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             // Windows that no longer exist cannot be recovered.
             for index in saved where !found.contains(index) { session.windows[index].hidden = nil }
         }
-        if stuck > 0 { reportIssue("\(stuck) Fenster ließen sich nach dem Neustart nicht einblenden.") }
+        if stuck > 0 { reportIssue(tr("\(stuck) windows could not be shown after the restart.", "\(stuck) Fenster ließen sich nach dem Neustart nicht einblenden.")) }
         saveSession()
         return moved || retry
     }
@@ -958,13 +976,13 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         shortcuts = registration
         for (shortcut, item) in layoutItems {
             let unavailable = registration.unavailable.contains(.layout(shortcut))
-            item.title = shortcut.label + (unavailable ? " (Kürzel nicht verfügbar)" : "")
+            item.title = shortcut.label + (unavailable ? tr(" (shortcut unavailable)", " (Kürzel nicht verfügbar)") : "")
         }
         let moves = WorkspaceCommand.numbers.filter { registration.unavailable.contains(.workspace(.move($0))) }
         let activations = WorkspaceCommand.numbers.filter { registration.unavailable.contains(.workspace(.activate($0))) }
         workspaceHelp.title = workspaceShortcutLabel
-        if !moves.isEmpty { workspaceHelp.title += " · ⌥⌘ belegt: " + moves.map(String.init).joined(separator: ", ") }
-        if !activations.isEmpty { workspaceHelp.title += " · ⌘ belegt: " + activations.map(String.init).joined(separator: ", ") }
+        if !moves.isEmpty { workspaceHelp.title += tr(" · ⌥⌘ taken: ", " · ⌥⌘ belegt: ") + moves.map(String.init).joined(separator: ", ") }
+        if !activations.isEmpty { workspaceHelp.title += tr(" · ⌘ taken: ", " · ⌘ belegt: ") + activations.map(String.init).joined(separator: ", ") }
     }
 
     private func report(_ message: String) {
@@ -1008,7 +1026,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             let frames = state.layout.frames(count: tiled.count, in: state.workArea, gap: gap)
             var constrained: Set<String> = []
             for (window, frame) in zip(tiled, frames) where !window.move(to: frame) {
-                constrained.insert(window.app.localizedName ?? window.appKey ?? "Eine App")
+                constrained.insert(window.app.localizedName ?? window.appKey ?? tr("An app", "Eine App"))
             }
             constrainedApps[id] = constrained.isEmpty ? nil : constrained
         }
@@ -1016,7 +1034,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         let apps = constrainedApps.values.reduce(into: Set<String>()) { $0.formUnion($1) }
         guard apps != reported else { return }
         reportIssue(apps.isEmpty ? nil : apps.sorted().joined(separator: ", ")
-            + ": Fenster ist größer als seine Kachel (Mindestgröße der App)")
+            + tr(": window is larger than its tile (minimum size of the app)", ": Fenster ist größer als seine Kachel (Mindestgröße der App)"))
     }
 
     private func perform(_ command: Command) {
@@ -1040,7 +1058,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
 
         let moving = movingFocused ? Windows.focused(in: windows) : nil
         if movingFocused && moving == nil {
-            reportIssue("Kein verwaltetes Fenster fokussiert")
+            reportIssue(tr("No managed window has focus", "Kein verwaltetes Fenster fokussiert"))
             apply(changed)
             return
         }
@@ -1065,8 +1083,9 @@ final class TilingApp: NSObject, NSApplicationDelegate {
                 workspaces[activeWorkspace, default: Workspace()].parked += parked
                 activeRestoreRetries = 0
                 let failed = restoreWorkspace(activeWorkspace, focusing: false)
-                reportIssue("Ein Fenster ließ sich nicht ausblenden. Arbeitsfläche bleibt aktiv."
-                    + (failed > 0 ? " \(failed) Fenster werden erneut eingeblendet." : ""))
+                reportIssue(tr("A window could not be hidden. The workspace stays active.",
+                               "Ein Fenster ließ sich nicht ausblenden. Arbeitsfläche bleibt aktiv.")
+                    + (failed > 0 ? tr(" \(failed) windows are shown again.", " \(failed) Fenster werden erneut eingeblendet.") : ""))
                 return false
             }
             recordParking(entry)
@@ -1094,7 +1113,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         windows = alreadyVisible + (moving.map { [$0] } ?? [])
         restoreWorkspace(number, alreadyVisible: alreadyVisible)
         let milliseconds = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-        logger.notice("Arbeitsfläche \(number, privacy: .public) aktiv, \(parked.count, privacy: .public) Fenster in \(milliseconds, privacy: .public) ms geparkt")
+        logger.notice("Workspace \(number, privacy: .public) active, \(parked.count, privacy: .public) windows parked in \(milliseconds, privacy: .public) ms")
         renderWorkspaces()
         return true
     }
@@ -1113,7 +1132,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         }
         workspaces[number, default: Workspace()].parked = failed
         saveSession()
-        reportIssue(failed.isEmpty ? nil : "Fenster ließ sich nicht einblenden. Erneut auf die Zahl klicken.")
+        reportIssue(failed.isEmpty ? nil : tr("A window could not be shown. Click the number again.", "Fenster ließ sich nicht einblenden. Erneut auf die Zahl klicken."))
         if focusing { focusAfterSwitch = true }
         finishReturningBy = ProcessInfo.processInfo.systemUptime + 0.35
         settleUntil = ProcessInfo.processInfo.systemUptime + 0.06

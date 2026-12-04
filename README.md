@@ -14,7 +14,7 @@ TilingMac is a Swift menu bar app. It arranges standard windows on each monitor 
 └───────────────────┴────────────┘
 ```
 
-The app's menus are in German. This README gives each German menu label with its English meaning.
+The app is in English, and in German when German is your first system language.
 
 ## Status
 
@@ -22,9 +22,9 @@ The app's menus are in German. This README gives each German menu label with its
 
 - **Ten workspaces** with a clickable indicator in the menu bar. **1**, **2** and **3** are always shown; other numbers appear while their workspace is active or holds windows.
 - **Layouts per monitor and workspace.** Main window, ratio, rotation, mirroring and order can all be changed.
-- **Always as main window** (*Immer als Hauptfenster*). Rules decide which windows take the main tile when they appear, such as a Teams call. A rule applies to one app and optionally to window titles that contain, or do not contain, some text. A rule wins over the saved position, also after TilingMac restarts. While the window stays open you can move it around as usual.
+- **Always as main window.** Rules decide which windows take the main tile when they appear, such as a Teams call. A rule applies to one app and optionally to window titles that contain, or do not contain, some text. A rule wins over the saved position, also after TilingMac restarts. While the window stays open you can move it around as usual.
 - **Native tabs** (for example in Terminal) keep their window's place and workspace when you switch tabs.
-- **Floating apps** (*Schwebende Apps*). The exception list starts with System Settings and SonicWall Mobile Connect and can be edited in the menu.
+- **Floating apps.** The exception list starts with System Settings and SonicWall Mobile Connect and can be edited in the menu.
 - **Local restore.** TilingMac saves the active workspace, window assignments and layouts. When an app is reopened and TilingMac cannot recognise its window, the app's last assignment is used.
 - **Fast switching.** TilingMac parks the windows of inactive workspaces outside the usable screen area and brings them back when you switch. In a local test, the windows of the target workspace were in place about 150–165 ms after they started moving.
 
@@ -57,14 +57,14 @@ open .build/TilingMac.app
 
 Or let `make install` copy the app to `~/Applications` (choose another place with `make install INSTALL_DIR=…`), and from then on start only that copy. Because the path changes, Accessibility access has to be granted once more.
 
-On first launch, allow **TilingMac** under **System Settings → Privacy & Security → Accessibility**. The TilingMac menu links there directly with **Freigabeeinstellungen öffnen** (open access settings). If the numbers do not show up in the menu bar, check under **System Settings → Menu Bar** that TilingMac is allowed to appear.
+On first launch, allow **TilingMac** under **System Settings → Privacy & Security → Accessibility**. The TilingMac menu links there directly with **Open Accessibility settings**. If the numbers do not show up in the menu bar, check under **System Settings → Menu Bar** that TilingMac is allowed to appear.
 
 ## Using it
 
-**Left-click** a number to switch workspaces. **Right-click** opens the menu with the status, mirroring per monitor, **Schwebende Apps** (floating apps), **Immer als Hauptfenster** (always as main window), **Fensterabstand** (window gap) and **Tiling pausieren** (pause tiling).
+**Left-click** a number to switch workspaces. **Right-click** opens the menu with the status, mirroring per monitor, **Floating apps**, **Always as main window**, **Window gap** and **Pause tiling**.
 
 - **Window gap** applies between windows and to the screen edge. Choose 0, 3, 7, 12, 16 or 24 pt, or a custom value up to 64 pt. The default is 7 pt.
-- **Always as main window → Regel für das aktive Fenster …** (rule for the active window) creates a rule for the window in front. The dialog shows its title and offers *Titel enthält* (title contains), *Titel enthält nicht* (title does not contain) or *Alle Fenster der App* (all of the app's windows). For Teams calls, *title does not contain* with text that only appears in the title of the main Teams window works well.
+- **Always as main window → Rule for the active window …** creates a rule for the window in front. The dialog shows its title and offers *Title contains*, *Title does not contain* or *All windows of the app*. For Teams calls, *title does not contain* with text that only appears in the title of the main Teams window works well.
 - **Paused**, TilingMac releases its global shortcuts and brings the windows of all workspaces back onto the screen. When you resume, they go back to their workspaces.
 
 ## Shortcuts
@@ -99,7 +99,7 @@ Layout shortcuts act on the monitor of the focused window. If no managed window 
 swift test
 ```
 
-`Sources/TilingLayout` holds the layout maths and the geometry for parking windows. `Sources/TilingMac` holds window control through the macOS Accessibility API, the menu bar, global shortcuts and the saved workspace state.
+`Sources/TilingLayout` holds the layout maths and the geometry for parking windows. `Sources/TilingMac` holds window control through the macOS Accessibility API, the menu bar, global shortcuts and the saved workspace state. Interface text goes through `tr(english, german)` in `Localization.swift`.
 
 `make app` signs local builds ad hoc by default. For a stable signature, put an existing code signing identity in `.signing.local.mk` as `SIGN_IDENTITY := certificate name`, or pass `make app SIGN_IDENTITY="certificate name"`. Switching from an ad hoc signature to a certificate may require granting Accessibility access again.
 

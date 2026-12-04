@@ -1,0 +1,72 @@
+#!/bin/sh
+# Starts TilingMac.
+#
+# macOS ties Accessibility access to the app's code signature. A local build is signed ad hoc, and
+# that signature changes with every build, so each update would need access granted again. This
+# script creates a self-signed code signing certificate in the login keychain once and signs the app
+# with it. The signature then stays the same across updates, and so does the access.
+#
+#   tilingmac                start TilingMac (signs it first if needed)
+#   tilingmac --sign-only    sign without starting
+#
+# Set TILINGMAC_NO_SIGNING=1 to skip the certificate and keep the ad hoc signature.
+set -eu
+
+app="@APP@"
+identity="TilingMac Local Signing"
+keychain="$HOME/Library/Keychains/login.keychain-db"
+link="$HOME/Applications/TilingMac.app"
+
+has_identity() {
+    security find-certificate -c "$identity" "$keychain" >/dev/null 2>&1
+}
+
+create_identity() {
+    echo "Creating the code signing certificate \"$identity\" in your login keychain."
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    cat >"$work/cert.cnf" <<CNF
+[req]
+distinguished_name = dn
+prompt = no
+x509_extensions = ext
+[dn]
+CN = $identity
+[ext]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+CNF
+    # The system's LibreSSL writes PKCS#12 files that the keychain can import.
+    /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$work/cert.cnf" \
+        -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null || return 1
+    password=$(/usr/bin/openssl rand -hex 16)
+    /usr/bin/openssl pkcs12 -export -inkey "$work/key.pem" -in "$work/cert.pem" -name "$identity" \
+        -out "$work/identity.p12" -passout "pass:$password" || return 1
+    security import "$work/identity.p12" -k "$keychain" -P "$password" -T /usr/bin/codesign >/dev/null || return 1
+    rm -rf "$work"
+    trap - EXIT
+}
+
+sign_app() {
+    if codesign -dvv "$app" 2>&1 | grep -q "^Authority=$identity\$"; then
+        return 0
+    fi
+    has_identity || create_identity || return 1
+    echo "Signing TilingMac with \"$identity\". If macOS asks whether codesign may use the key, choose Always Allow."
+    codesign --force --sign "$identity" --keychain "$keychain" "$app" || return 1
+    echo "Grant Accessibility access once more; it now stays across updates."
+}
+
+if [ "${TILINGMAC_NO_SIGNING:-0}" != 1 ]; then
+    sign_app || echo "Signing failed; TilingMac keeps its ad hoc signature." >&2
+fi
+[ "${1:-}" = "--sign-only" ] && exit 0
+
+# Link the app into ~/Applications for Finder, Spotlight and login items. This cannot happen during
+# `brew install`, whose sandbox blocks writes to the home folder.
+if [ ! -e "$link" ]; then
+    mkdir -p "$HOME/Applications" && ln -sfn "$app" "$link" &&
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$link" >/dev/null 2>&1 || true
+fi
+exec /usr/bin/open -a "$app" "$@"

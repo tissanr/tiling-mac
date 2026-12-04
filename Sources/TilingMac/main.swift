@@ -28,6 +28,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private var monitorAttempts: [Int: Int] = [:]
     private static let monitorAttemptLimit = 3
     private var lastScan: Set<String> = []
+    /// Windows seen for the first time in the last scan; only these are moved to the main tile by a rule.
+    private var openedWindows: Set<CGWindowID> = []
     /// Tabs that replaced another tab of the same window in the last scan (old window → new window).
     private var tabSuccessors: [CGWindowID: CGWindowID] = [:]
     /// When each window was last on screen, so a tab switch that spans two scans is still recognised.
@@ -64,6 +66,12 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private let floatingAppsMenu = NSMenu()
     private let mirrorMenu = NSMenu()
     private let gapMenu = NSMenu()
+    private let mainRulesMenu = NSMenu()
+    private static let mainRulesKey = "mainWindowRules"
+    private var mainRules: [MainWindowRule] = {
+        guard let data = UserDefaults.standard.data(forKey: mainRulesKey) else { return [] }
+        return (try? JSONDecoder().decode([MainWindowRule].self, from: data)) ?? []
+    }()
     private static let gapKey = "windowGap"
     private static let gapPresets: [CGFloat] = [0, 3, 7, 12, 16, 24]
     private var gap: CGFloat = {
@@ -165,6 +173,10 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         mirrorMenu.autoenablesItems = false
         mirrorEntry.submenu = mirrorMenu
         menu.addItem(mirrorEntry)
+        let mainRulesEntry = NSMenuItem(title: "Immer als Hauptfenster", action: nil, keyEquivalent: "")
+        mainRulesEntry.submenu = mainRulesMenu
+        rebuildMainRulesMenu()
+        menu.addItem(mainRulesEntry)
         let gapEntry = NSMenuItem(title: "Fensterabstand", action: nil, keyEquivalent: "")
         gapEntry.submenu = gapMenu
         rebuildGapMenu()
@@ -271,6 +283,93 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         reset.target = self
         reset.isEnabled = floatingApps != Self.defaultFloatingApps
         floatingAppsMenu.addItem(reset)
+    }
+
+    private func rebuildMainRulesMenu() {
+        mainRulesMenu.removeAllItems()
+        mainRulesMenu.autoenablesItems = false
+        for (index, rule) in mainRules.enumerated() {
+            let entry = NSMenuItem(title: rule.summary, action: nil, keyEquivalent: "")
+            let actions = NSMenu()
+            let remove = NSMenuItem(title: "Regel entfernen", action: #selector(removeMainRule), keyEquivalent: "")
+            remove.target = self
+            remove.tag = index
+            actions.addItem(remove)
+            entry.submenu = actions
+            mainRulesMenu.addItem(entry)
+        }
+        if !mainRules.isEmpty { mainRulesMenu.addItem(.separator()) }
+        let add = NSMenuItem(title: "Regel für das aktive Fenster …", action: #selector(addMainRule), keyEquivalent: "")
+        add.target = self
+        mainRulesMenu.addItem(add)
+    }
+
+    /// Asks how windows like the focused one should be recognised and adds a rule for them.
+    @objc private func addMainRule() {
+        guard updateWindows() != nil, let window = Windows.focused(in: windows), let app = window.appKey else {
+            reportIssue("Kein Fenster im Vordergrund, für das eine Regel angelegt werden kann.")
+            return
+        }
+        let appName = window.app.localizedName ?? app
+        let title = window.title ?? ""
+        let alert = NSAlert()
+        alert.messageText = "\(appName) immer als Hauptfenster"
+        alert.informativeText = "Passende Fenster kommen beim Öffnen in die Hauptkachel.\n\n"
+            + "Titel des aktiven Fensters:\n\(title.isEmpty ? "(ohne Titel)" : title)"
+        let choice = NSPopUpButton(frame: NSRect(x: 0, y: 30, width: 300, height: 26), pullsDown: false)
+        choice.addItems(withTitles: ["Titel enthält", "Titel enthält nicht", "Alle Fenster der App"])
+        let field = NSTextField(string: title)
+        field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
+        field.placeholderString = "Text im Fenstertitel"
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 56))
+        accessory.addSubview(choice)
+        accessory.addSubview(field)
+        alert.accessoryView = accessory
+        alert.addButton(withTitle: "Regel anlegen")
+        alert.addButton(withTitle: "Abbrechen")
+        alert.window.initialFirstResponder = field
+        if #available(macOS 14, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let match: MainWindowRule.Match = [.contains, .excludes, .any][choice.indexOfSelectedItem]
+        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rule = MainWindowRule(app: app, appName: appName, match: match, text: text)
+        if !mainRules.contains(rule) { mainRules.append(rule) }
+        saveMainRules()
+        window.focus()
+        if rule.matches(app: app, title: window.title) { promoteToMain(window.id) }
+    }
+
+    @objc private func removeMainRule(_ item: NSMenuItem) {
+        guard mainRules.indices.contains(item.tag) else { return }
+        mainRules.remove(at: item.tag)
+        saveMainRules()
+    }
+
+    private func saveMainRules() {
+        if let data = try? JSONEncoder().encode(mainRules) {
+            UserDefaults.standard.set(data, forKey: Self.mainRulesKey)
+        }
+        rebuildMainRulesMenu()
+    }
+
+    private func isMainByRule(_ window: ManagedWindow) -> Bool {
+        let rules = mainRules.filter { $0.app == window.appKey }
+        guard !rules.isEmpty, !isFloating(window) else { return false }
+        let title = window.title
+        return rules.contains { $0.matches(app: window.appKey, title: title) }
+    }
+
+    private func promoteToMain(_ id: CGWindowID) {
+        guard let display = states.first(where: { $0.value.order.contains(id) })?.key,
+              var state = states[display], state.order.first != id else { return }
+        state.order.removeAll { $0 == id }
+        state.order.insert(id, at: 0)
+        states[display] = state
+        apply([display])
     }
 
     private func rebuildGapMenu() {
@@ -521,11 +620,15 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             let priorOrder = Set(state.order)
             let retained = state.order.filter { visibleIDs.contains($0) || pendingReturnIDs.contains($0) }
             let additions = (groups[display.id] ?? []).filter { !priorOrder.contains($0.id) }
-            let order = retained + additions.enumerated().sorted { left, right in
+            let arrivals = additions.enumerated().sorted { left, right in
                 let a = savedOrder(of: left.element, on: display)
                 let b = savedOrder(of: right.element, on: display)
                 return a == b ? left.offset < right.offset : a < b
-            }.map { $0.element.id }
+            }.map(\.element)
+            // Windows TilingMac already knows keep their saved rank, also after a restart.
+            let mainArrivals = Set(arrivals.filter { openedWindows.contains($0.id) && isMainByRule($0) }.map(\.id))
+            let order = MainWindowRule.promoted(retained + arrivals.map(\.id), arrivals: arrivals.map(\.id),
+                                                isMain: mainArrivals.contains)
             if order != state.order || display.workArea != state.workArea {
                 changed.insert(display.id)
             }
@@ -547,6 +650,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         let previouslySeen = Set(session.windows.map(\.instance))
         let known = scanned.filter { previouslySeen.contains($0.instanceKey) }
         let new = scanned.filter { !previouslySeen.contains($0.instanceKey) }
+        openedWindows = Set(new.map(\.id))
         let previousScan = lastScan
         lastScan = Set(scanned.map(\.instanceKey))
         var visible: [CGWindowID: ManagedWindow] = [:]
@@ -561,7 +665,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         }.map { key, record in
             (key: key, candidate: TabSuccession.Candidate(
                 id: record.window.id, pid: record.window.app.processIdentifier,
-                lastFrame: record.window.frame, currentFrame: Windows.currentFrame(of: record.window.id)
+                lastFrame: record.window.frame, currentFrame: Windows.currentFrame(of: record.window.id),
+                minimized: record.window.isMinimized
             ))
         }
         tabSuccessors = [:]
@@ -592,13 +697,16 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             let index = prior?.index ?? bind(window, app: app, on: actual)
             // A newly selected tab takes over the place of the tab it replaces.
             var isTabSwitch = false
+            let pid = original.app.processIdentifier
             if !previousScan.contains(key), !returningKeys.contains(key),
+               vanishedTabs.contains(where: { $0.candidate.pid == pid }),
                let predecessor = TabSuccession.predecessor(
-                   pid: original.app.processIdentifier, frame: original.frame, among: vanishedTabs.map(\.candidate)),
+                   pid: pid, frame: original.frame, tabbed: original.isTabbed, among: vanishedTabs.map(\.candidate)),
                let position = vanishedTabs.firstIndex(where: { $0.candidate.id == predecessor }),
                let predecessorIndex = windowRecords[vanishedTabs[position].key]?.index {
                 session.windows[index].placement = session.windows[predecessorIndex].placement
                 tabSuccessors[predecessor] = original.id
+                logger.notice("Tab-Wechsel: #\(predecessor) → #\(original.id) übernimmt dessen Platz")
                 vanishedTabs.remove(at: position)
                 isTabSwitch = true
             }

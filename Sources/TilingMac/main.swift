@@ -50,6 +50,10 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private var finishReturningBy: TimeInterval = 0
     private var timer: Timer?
     private var shortcuts: GlobalShortcuts?
+    /// Commands that arrived while windows were settling; they run in order once a scan succeeds.
+    private var deferredCommands: [(command: Command, displayID: CGDirectDisplayID?, deadline: TimeInterval)] = []
+    private var deferredRetryScheduled = false
+    private static let deferredCommandLimit: TimeInterval = 1.5
     private var workspaceItem: NSStatusItem?
     private struct WorkspaceIndicator: Equatable {
         let number: Int
@@ -232,7 +236,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func mirrorOnMonitor(_ item: NSMenuItem) {
-        performLayout(.mirror, on: CGDirectDisplayID(item.tag))
+        run(.layout(.mirror), on: CGDirectDisplayID(item.tag))
     }
 
     @objc private func workspaceClicked(_ button: NSStatusBarButton) {
@@ -246,7 +250,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             let left = button.bounds.midX - textWidth / 2
             let index = Int(floor((point.x - left + gap / 2) / step))
             if indicators.indices.contains(index) {
-                switchWorkspace(to: indicators[index].number, movingFocused: false)
+                run(.workspace(.activate(indicators[index].number)))
                 return
             }
         }
@@ -255,7 +259,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func selectWorkspace(_ item: NSMenuItem) {
-        switchWorkspace(to: item.tag, movingFocused: false)
+        run(.workspace(.activate(item.tag)))
     }
 
     private func rebuildFloatingAppsMenu() {
@@ -542,7 +546,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
 
     @objc private func performMenuShortcut(_ item: NSMenuItem) {
         guard let shortcut = Shortcut(rawValue: UInt32(item.tag)) else { return }
-        performLayout(shortcut)
+        run(.layout(shortcut))
     }
 
     @objc private func spaceChanged(_ notification: Notification) {
@@ -972,7 +976,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             return
         }
         guard shortcuts == nil else { return }
-        let registration = GlobalShortcuts { [weak self] command in self?.perform(command) }
+        let registration = GlobalShortcuts { [weak self] command in self?.run(command) }
         shortcuts = registration
         for (shortcut, item) in layoutItems {
             let unavailable = registration.unavailable.contains(.layout(shortcut))
@@ -1037,16 +1041,68 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             + tr(": window is larger than its tile (minimum size of the app)", ": Fenster ist größer als seine Kachel (Mindestgröße der App)"))
     }
 
-    private func perform(_ command: Command) {
+    /// Runs a shortcut, menu or click command. While windows are still settling after a Space or
+    /// workspace change, the command waits and runs afterwards instead of being dropped.
+    private func run(_ command: Command, on displayID: CGDirectDisplayID? = nil) {
+        guard deferredCommands.isEmpty, let changed = updateWindows() else {
+            deferCommand(command, on: displayID)
+            return
+        }
+        execute(command, on: displayID, changed: changed)
+    }
+
+    private func execute(_ command: Command, on displayID: CGDirectDisplayID?, changed: Set<CGDirectDisplayID>) {
         switch command {
-        case .layout(let shortcut): performLayout(shortcut)
-        case .workspace(.activate(let number)): switchWorkspace(to: number, movingFocused: false)
-        case .workspace(.move(let number)): switchWorkspace(to: number, movingFocused: true)
+        case .layout(let shortcut): performLayout(shortcut, on: displayID, changed: changed)
+        case .workspace(.activate(let number)): switchWorkspace(to: number, movingFocused: false, changed: changed)
+        case .workspace(.move(let number)): switchWorkspace(to: number, movingFocused: true, changed: changed)
         }
     }
 
-    private func switchWorkspace(to number: Int, movingFocused: Bool) {
-        guard let changed = updateWindows() else { return }
+    private func deferCommand(_ command: Command, on displayID: CGDirectDisplayID?) {
+        // Without access or while paused there is nothing to wait for.
+        guard AXIsProcessTrusted(), !paused else {
+            deferredCommands.removeAll()
+            return
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.deferredCommandLimit
+        deferredCommands.append((command, displayID, deadline))
+        scheduleDeferredCommands()
+    }
+
+    private func scheduleDeferredCommands() {
+        guard !deferredRetryScheduled else { return }
+        deferredRetryScheduled = true
+        let wait = max(0.03, settleUntil - ProcessInfo.processInfo.systemUptime)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self else { return }
+            deferredRetryScheduled = false
+            runDeferredCommands()
+        }
+    }
+
+    private func runDeferredCommands() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let count = deferredCommands.count
+        deferredCommands.removeAll { $0.deadline < now }
+        if deferredCommands.count < count {
+            reportIssue(tr("Shortcut skipped: windows did not settle in time", "Kürzel übersprungen: Fenster kamen nicht rechtzeitig zur Ruhe"))
+        }
+        guard !deferredCommands.isEmpty else { return }
+        guard AXIsProcessTrusted(), !paused else {
+            deferredCommands.removeAll()
+            return
+        }
+        guard let changed = updateWindows() else {
+            scheduleDeferredCommands()
+            return
+        }
+        let next = deferredCommands.removeFirst()
+        execute(next.command, on: next.displayID, changed: changed)
+        if !deferredCommands.isEmpty { scheduleDeferredCommands() }
+    }
+
+    private func switchWorkspace(to number: Int, movingFocused: Bool, changed: Set<CGDirectDisplayID>) {
         if number == activeWorkspace {
             apply(changed)
             if !movingFocused, workspaces[number]?.parked.isEmpty == false {
@@ -1150,8 +1206,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         if let issue { logger.error("\(issue, privacy: .public)") }
     }
 
-    private func performLayout(_ shortcut: Shortcut, on displayID: CGDirectDisplayID? = nil) {
-        guard var changed = updateWindows() else { return }
+    private func performLayout(_ shortcut: Shortcut, on displayID: CGDirectDisplayID?, changed scanned: Set<CGDirectDisplayID>) {
+        var changed = scanned
         defer { apply(changed) }
         let focused = Windows.focused(in: windows)
         let pointer = CGEvent(source: nil)?.location

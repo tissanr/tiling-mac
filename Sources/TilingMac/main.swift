@@ -28,8 +28,6 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private var monitorAttempts: [Int: Int] = [:]
     private static let monitorAttemptLimit = 3
     private var lastScan: Set<String> = []
-    /// Windows seen for the first time in the last scan; only these are moved to the main tile by a rule.
-    private var openedWindows: Set<CGWindowID> = []
     /// Tabs that replaced another tab of the same window in the last scan (old window → new window).
     private var tabSuccessors: [CGWindowID: CGWindowID] = [:]
     /// When each window was last on screen, so a tab switch that spans two scans is still recognised.
@@ -625,8 +623,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
                 let b = savedOrder(of: right.element, on: display)
                 return a == b ? left.offset < right.offset : a < b
             }.map(\.element)
-            // Windows TilingMac already knows keep their saved rank, also after a restart.
-            let mainArrivals = Set(arrivals.filter { openedWindows.contains($0.id) && isMainByRule($0) }.map(\.id))
+            // A rule wins over the saved rank, also when TilingMac restarts.
+            let mainArrivals = Set(arrivals.filter(isMainByRule).map(\.id))
             let order = MainWindowRule.promoted(retained + arrivals.map(\.id), arrivals: arrivals.map(\.id),
                                                 isMain: mainArrivals.contains)
             if order != state.order || display.workArea != state.workArea {
@@ -650,7 +648,6 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         let previouslySeen = Set(session.windows.map(\.instance))
         let known = scanned.filter { previouslySeen.contains($0.instanceKey) }
         let new = scanned.filter { !previouslySeen.contains($0.instanceKey) }
-        openedWindows = Set(new.map(\.id))
         let previousScan = lastScan
         lastScan = Set(scanned.map(\.instanceKey))
         var visible: [CGWindowID: ManagedWindow] = [:]

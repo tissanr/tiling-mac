@@ -18,7 +18,7 @@ TilingMac ist eine Swift-App für die Menüleiste. Sie ordnet Standardfenster pr
 
 - **Zehn Arbeitsflächen** mit einer klickbaren Anzeige. **1**, **2** und **3** bleiben sichtbar, weitere Zahlen erscheinen, sobald die jeweilige Arbeitsfläche aktiv oder belegt ist.
 - **Layouts pro Monitor und Arbeitsfläche.** Hauptfenster, Verhältnis, Rotation, Spiegelung und Reihenfolge lassen sich ändern.
-- **Immer als Hauptfenster.** Regeln legen fest, welche Fenster beim Öffnen in die Hauptkachel kommen, etwa der Teams-Call. Eine Regel gilt für eine App und optional für Fenstertitel, die einen Text enthalten oder nicht enthalten. Danach lässt sich das Fenster wie gewohnt umsortieren.
+- **Immer als Hauptfenster.** Regeln legen fest, welche Fenster beim Öffnen in die Hauptkachel kommen, etwa der Teams-Call. Eine Regel gilt für eine App und optional für Fenstertitel, die einen Text enthalten oder nicht enthalten. Die Regel geht dabei vor den gespeicherten Rang, auch nach einem Neustart von TilingMac. Solange das Fenster offen bleibt, lässt es sich wie gewohnt umsortieren.
 - **Native Tabs** (etwa im Terminal) behalten beim Wechsel den Platz und die Arbeitsfläche ihres Fensters.
 - **Schwebende Apps.** Die Ausnahmeliste beginnt mit den Systemeinstellungen und SonicWall Mobile Connect und lässt sich im Menü bearbeiten.
 - **Lokale Wiederherstellung.** TilingMac speichert die aktive Arbeitsfläche, Fensterzuordnungen und Layouts. Beim erneuten Öffnen einer App dient ihre letzte Zuordnung als Ersatz, falls TilingMac das Fenster nicht wiedererkennt.

@@ -18,6 +18,8 @@ TilingMac ist eine Swift-App für die Menüleiste. Sie ordnet Standardfenster pr
 
 - **Zehn Arbeitsflächen** mit einer klickbaren Anzeige. **1**, **2** und **3** bleiben sichtbar, weitere Zahlen erscheinen, sobald die jeweilige Arbeitsfläche aktiv oder belegt ist.
 - **Layouts pro Monitor und Arbeitsfläche.** Hauptfenster, Verhältnis, Rotation, Spiegelung und Reihenfolge lassen sich ändern.
+- **Immer als Hauptfenster.** Regeln legen fest, welche Fenster beim Öffnen in die Hauptkachel kommen, etwa der Teams-Call. Eine Regel gilt für eine App und optional für Fenstertitel, die einen Text enthalten oder nicht enthalten. Danach lässt sich das Fenster wie gewohnt umsortieren.
+- **Native Tabs** (etwa im Terminal) behalten beim Wechsel den Platz und die Arbeitsfläche ihres Fensters.
 - **Schwebende Apps.** Die Ausnahmeliste beginnt mit den Systemeinstellungen und SonicWall Mobile Connect und lässt sich im Menü bearbeiten.
 - **Lokale Wiederherstellung.** TilingMac speichert die aktive Arbeitsfläche, Fensterzuordnungen und Layouts. Beim erneuten Öffnen einer App dient ihre letzte Zuordnung als Ersatz, falls TilingMac das Fenster nicht wiedererkennt.
 - **Schnelle Wechsel.** TilingMac parkt Fenster inaktiver Arbeitsflächen außerhalb der nutzbaren Bildschirmfläche und holt sie beim Wechsel zurück. In einem lokalen Test erkannte die App die Fenster der Zielarbeitsfläche nach rund 150–165 ms ab Beginn der Fensterbewegungen.
@@ -41,7 +43,7 @@ Alternativ kopiert `make install` die App nach `~/Applications` (anderer Ort üb
 
 Beim ersten Start **TilingMac** unter **Systemeinstellungen → Datenschutz & Sicherheit** für die Bedienungshilfen freigeben. In macOS 27 liegt der Schalter unter **Gerätesteuerung und Datenzugriff**. Das Menü von TilingMac bietet den direkten Einstieg **Freigabeeinstellungen öffnen**. Falls die Zahlenleiste fehlt, unter **Systemeinstellungen → Menüleiste** prüfen, ob TilingMac eingeblendet ist.
 
-Ein **Linksklick** auf eine Zahl wechselt die Arbeitsfläche. Ein **Rechtsklick** öffnet das Menü mit dem Status, der Monitorauswahl zum Spiegeln, den **Schwebenden Apps**, dem **Fensterabstand** und **Tiling pausieren**. Der Fensterabstand gilt zwischen den Fenstern und zum Bildschirmrand. Wählbar sind 0, 3, 7, 12, 16 und 24 pt oder ein eigener Wert bis 64 pt, Standard sind 7 pt. Im pausierten Zustand gibt TilingMac seine globalen Kürzel frei und holt die Fenster aller Arbeitsflächen zurück auf den Bildschirm. Beim Fortsetzen werden sie wieder ihren Arbeitsflächen zugeordnet.
+Ein **Linksklick** auf eine Zahl wechselt die Arbeitsfläche. Ein **Rechtsklick** öffnet das Menü mit dem Status, der Monitorauswahl zum Spiegeln, den **Schwebenden Apps**, **Immer als Hauptfenster**, dem **Fensterabstand** und **Tiling pausieren**. Der Fensterabstand gilt zwischen den Fenstern und zum Bildschirmrand. Wählbar sind 0, 3, 7, 12, 16 und 24 pt oder ein eigener Wert bis 64 pt, Standard sind 7 pt. Unter **Immer als Hauptfenster → Regel für das aktive Fenster …** entsteht eine Regel für das Fenster im Vordergrund. Der Dialog zeigt dessen Titel und bietet „Titel enthält“, „Titel enthält nicht“ oder „Alle Fenster der App“. Für Teams-Calls passt etwa „Titel enthält nicht“ mit einem Text, der nur im Titel des Teams-Hauptfensters steht. Im pausierten Zustand gibt TilingMac seine globalen Kürzel frei und holt die Fenster aller Arbeitsflächen zurück auf den Bildschirm. Beim Fortsetzen werden sie wieder ihren Arbeitsflächen zugeordnet.
 
 ## Tastenkürzel
 

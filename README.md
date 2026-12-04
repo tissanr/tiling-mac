@@ -1,3 +1,5 @@
+<img src="Resources/AppIcon.png" alt="" width="128" align="right">
+
 # TilingMac
 
 **Automatisches Tiling für macOS mit einem Hauptfenster und einem Fensterstapel.**
@@ -96,8 +98,9 @@ swift test
 ## Release erstellen
 
 1. Version in `AppInfo.plist` erhöhen (`CFBundleShortVersionString` und `CFBundleVersion`).
-2. Auf `main` taggen und das Release anlegen: `git tag v0.3.0 && git push origin v0.3.0`, dann `gh release create v0.3.0`.
-3. Im Tap [`tissanr/homebrew-tap`](https://github.com/tissanr/homebrew-tap) in `Formula/tilingmac.rb` die URL des Tag-Archivs und dessen SHA-256 eintragen (`curl -sL <url> | shasum -a 256`).
+2. Das Icon entsteht aus `scripts/make-icon.swift`. Nach Änderungen daran `make icon` ausführen und `Resources/` mit committen.
+3. Auf `main` taggen und das Release anlegen: `git tag v0.3.0 && git push origin v0.3.0`, dann `gh release create v0.3.0`.
+4. Im Tap [`tissanr/homebrew-tap`](https://github.com/tissanr/homebrew-tap) in `Formula/tilingmac.rb` die URL des Tag-Archivs und dessen SHA-256 eintragen (`curl -sL <url> | shasum -a 256`).
 
 ## Lizenz
 

@@ -58,6 +58,23 @@ struct ManagedWindow {
         return nil
     }
 
+    var title: String? {
+        element.attribute(kAXTitleAttribute) as? String
+    }
+
+    var isMinimized: Bool {
+        element.attribute(kAXMinimizedAttribute) as? Bool == true
+    }
+
+    /// Shows a tab bar with at least two native tabs.
+    var isTabbed: Bool {
+        guard let children = element.attribute(kAXChildrenAttribute) as? [AXUIElement] else { return false }
+        return children.contains { child in
+            child.attribute(kAXRoleAttribute) as? String == kAXTabGroupRole
+                && ((child.attribute(kAXTabsAttribute) as? [AXUIElement])?.count ?? 0) >= 2
+        }
+    }
+
     func relocated(to display: Display) -> ManagedWindow? {
         let area = display.workArea
         var point = CGPoint(x: max(area.minX, area.midX - frame.width / 2),

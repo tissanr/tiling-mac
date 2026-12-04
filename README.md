@@ -14,7 +14,7 @@ TilingMac ist eine Swift-App für die Menüleiste. Sie ordnet Standardfenster pr
 
 ## Aktueller Stand
 
-**0.2.9 · Entwicklungsstand.** Die App ist lokal aus dem Quellcode baubar. Der bisherige Praxistest lief auf einem Apple-Silicon-Mac mit macOS 27 und drei Bildschirmen. Das Projekt zielt auf macOS 13 oder neuer.
+**0.3.0 · erstes Release.** Die App lässt sich über Homebrew installieren oder lokal aus dem Quellcode bauen. Der bisherige Praxistest lief auf einem Apple-Silicon-Mac mit macOS 27 und drei Bildschirmen. Das Projekt zielt auf macOS 13 oder neuer.
 
 - **Zehn Arbeitsflächen** mit einer klickbaren Anzeige. **1**, **2** und **3** bleiben sichtbar, weitere Zahlen erscheinen, sobald die jeweilige Arbeitsfläche aktiv oder belegt ist.
 - **Layouts pro Monitor und Arbeitsfläche.** Hauptfenster, Verhältnis, Rotation, Spiegelung und Reihenfolge lassen sich ändern.
@@ -27,8 +27,20 @@ TilingMac ist eine Swift-App für die Menüleiste. Sie ordnet Standardfenster pr
 ### Bekannte Einschränkungen
 
 - Einzelne Tastenkürzel funktionieren noch nicht zuverlässig. Welche Kombinationen und Apps betroffen sind, wird in [GitHub-Issue #1](https://github.com/tissanr/tiling-mac/issues/1) erfasst. `⌘` plus Zahl ist absichtlich systemweit belegt und kann etwa die Tab-Auswahl im Browser übernehmen.
+- Mission Control zeigt die Fenster klein, weil die geparkten Fenster der anderen Arbeitsflächen mit angeordnet werden. Abhilfe schafft **Systemeinstellungen → Schreibtisch & Dock → Mission Control → Fenster nach Programm gruppieren**.
 - Die Arbeitsflächen sind virtuell und liegen innerhalb eines macOS-Schreibtischs. Am Bildschirmrand kann beim Parken je nach Fenster und Monitoranordnung ein schmaler Rand sichtbar bleiben.
 - Dialoge und native Vollbildfenster bleiben frei. Apps können Mindestgrößen erzwingen. Ist ein Fenster größer als seine Kachel, meldet das Menü die App. TilingMac öffnet geschlossene Apps bei der Wiederherstellung nicht automatisch.
+
+## Installation über Homebrew
+
+```sh
+brew install tissanr/tap/tilingmac
+tilingmac
+```
+
+Homebrew baut die App lokal aus dem Quellcode. Vorausgesetzt sind die Xcode Command Line Tools (`xcode-select --install`). Der erste Aufruf von `tilingmac` verlinkt die App nach `~/Applications` und startet sie. Danach findet sie sich auch über Spotlight. Für den automatischen Start TilingMac unter **Systemeinstellungen → Allgemein → Anmeldeobjekte** hinzufügen.
+
+Weil die App lokal und ohne Developer-ID signiert wird, verlangt macOS nach jedem Update (`brew upgrade tilingmac`) die Freigabe für die Bedienungshilfen erneut. Den alten Eintrag in der Liste dabei entfernen und TilingMac neu hinzufügen.
 
 ## Lokal starten
 
@@ -81,6 +93,12 @@ swift test
 
 `make app` signiert lokale Builds standardmäßig ad hoc. Für eine wiederverwendbare Signatur kann eine vorhandene Codesignatur-Identität in `.signing.local.mk` mit `SIGN_IDENTITY := Name des Zertifikats` hinterlegt oder über `make app SIGN_IDENTITY="Name des Zertifikats"` gewählt werden. Ein Wechsel von Ad-hoc-Signatur zu einem Zertifikat kann eine neue Freigabe der Bedienungshilfen erfordern.
 
-## Geplanter Rollout über Homebrew
+## Release erstellen
 
-Der Installationsweg ist als **Cask im bestehenden Tap** vorgesehen. Vor dem ersten Rollout stehen die Prüfung der Tastenkürzel und ein Release-Build für die unterstützten Architekturen an. Für die Verteilung ist ein mit Developer ID signiertes und von Apple notarisiertes App-Bundle vorgesehen. Der Cask soll auf ein versioniertes Release-Archiv mit SHA-256-Prüfsumme verweisen. Vor der Freigabe sind der Downloadzugriff für die Zielgruppe sowie Installation und Updates auf einem zweiten Mac zu prüfen. [Homebrew Cask Cookbook](https://docs.brew.sh/Cask-Cookbook) · [Apple-Notarisierung](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+1. Version in `AppInfo.plist` erhöhen (`CFBundleShortVersionString` und `CFBundleVersion`).
+2. Auf `main` taggen und das Release anlegen: `git tag v0.3.0 && git push origin v0.3.0`, dann `gh release create v0.3.0`.
+3. Im Tap [`tissanr/homebrew-tap`](https://github.com/tissanr/homebrew-tap) in `Formula/tilingmac.rb` die URL des Tag-Archivs und dessen SHA-256 eintragen (`curl -sL <url> | shasum -a 256`).
+
+## Lizenz
+
+MIT, siehe [LICENSE](LICENSE).

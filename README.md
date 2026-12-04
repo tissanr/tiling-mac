@@ -44,7 +44,9 @@ tilingmac
 
 Homebrew builds the app from source on your Mac. You need the Xcode Command Line Tools (`xcode-select --install`). The first run of `tilingmac` links the app into `~/Applications` and starts it; after that Spotlight finds it too. To start it at login, add TilingMac under **System Settings → General → Login Items**.
 
-Because the app is built locally without a Developer ID, macOS asks for Accessibility access again after every update (`brew upgrade tilingmac`). Remove the old entry from the list and add TilingMac again.
+macOS ties Accessibility access to the app's signature. A local build is only signed ad hoc, and that signature changes with every build. So on its first run `tilingmac` creates a self-signed code signing certificate, "TilingMac Local Signing", in your login keychain and signs the app with it. The certificate stays on your Mac and only ever signs your own build. With it, the signature and with it the access stay the same across updates. If macOS asks whether `codesign` may use the key, choose **Always Allow**.
+
+After `brew upgrade tilingmac`, quit TilingMac and run `tilingmac` once, so the new build is signed before it starts. To keep the ad hoc signature instead, set `TILINGMAC_NO_SIGNING=1`; then access has to be granted again after every update.
 
 ## Build from source
 

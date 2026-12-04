@@ -52,10 +52,16 @@ sign_app() {
     if codesign -dvv "$app" 2>&1 | grep -q "^Authority=$identity\$"; then
         return 0
     fi
-    has_identity || create_identity || return 1
+    created=0
+    if ! has_identity; then
+        create_identity || return 1
+        created=1
+    fi
     echo "Signing TilingMac with \"$identity\". If macOS asks whether codesign may use the key, choose Always Allow."
-    codesign --force --sign "$identity" --keychain "$keychain" "$app" || return 1
-    echo "Grant Accessibility access once more; it now stays across updates."
+    codesign --force --sign "$identity" --keychain "$keychain" "$app" >/dev/null 2>&1 || return 1
+    if [ "$created" = 1 ]; then
+        echo "Grant Accessibility access once more; from now on it stays across updates."
+    fi
 }
 
 if [ "${TILINGMAC_NO_SIGNING:-0}" != 1 ]; then

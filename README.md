@@ -16,7 +16,7 @@ TilingMac ist eine Swift-App für die Menüleiste. Sie ordnet Standardfenster pr
 
 ## Aktueller Stand
 
-**0.3.0 · erstes Release.** Die App lässt sich über Homebrew installieren oder lokal aus dem Quellcode bauen. Der bisherige Praxistest lief auf einem Apple-Silicon-Mac mit macOS 27 und drei Bildschirmen. Das Projekt zielt auf macOS 13 oder neuer.
+**0.3.1 · erstes Release.** Die App lässt sich über Homebrew installieren oder lokal aus dem Quellcode bauen. Der bisherige Praxistest lief auf einem Apple-Silicon-Mac mit macOS 27 und drei Bildschirmen. Das Projekt zielt auf macOS 13 oder neuer.
 
 - **Zehn Arbeitsflächen** mit einer klickbaren Anzeige. **1**, **2** und **3** bleiben sichtbar, weitere Zahlen erscheinen, sobald die jeweilige Arbeitsfläche aktiv oder belegt ist.
 - **Layouts pro Monitor und Arbeitsfläche.** Hauptfenster, Verhältnis, Rotation, Spiegelung und Reihenfolge lassen sich ändern.
@@ -99,7 +99,7 @@ swift test
 
 1. Version in `AppInfo.plist` erhöhen (`CFBundleShortVersionString` und `CFBundleVersion`).
 2. Das Icon entsteht aus `scripts/make-icon.swift`. Nach Änderungen daran `make icon` ausführen und `Resources/` mit committen.
-3. Auf `main` taggen und das Release anlegen: `git tag v0.3.0 && git push origin v0.3.0`, dann `gh release create v0.3.0`.
+3. Auf `main` taggen und das Release anlegen: `git tag v0.3.1 && git push origin v0.3.1`, dann `gh release create v0.3.1`.
 4. Im Tap [`tissanr/homebrew-tap`](https://github.com/tissanr/homebrew-tap) in `Formula/tilingmac.rb` die URL des Tag-Archivs und dessen SHA-256 eintragen (`curl -sL <url> | shasum -a 256`).
 
 ## Lizenz

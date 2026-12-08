@@ -18,7 +18,7 @@ The app is in English, and in German when German is your first system language.
 
 ## Status
 
-**0.3.4.** Install it with Homebrew or build it from source. It has been used daily on an Apple silicon Mac with macOS 27 and three displays. The project targets macOS 13 or later.
+**0.3.5.** Install it with Homebrew or build it from source. It has been used daily on an Apple silicon Mac with macOS 27 and three displays. The project targets macOS 13 or later.
 
 - **Ten workspaces** with a clickable indicator in the menu bar. **1**, **2** and **3** are always shown; other numbers appear while their workspace is active or holds windows.
 - **Layouts per monitor and workspace.** Main window, ratio, rotation, mirroring and order can all be changed.
@@ -109,7 +109,7 @@ swift test
 
 1. Raise the version in `AppInfo.plist` (`CFBundleShortVersionString` and `CFBundleVersion`).
 2. The icon is drawn by `scripts/make-icon.swift`. After changing it, run `make icon` and commit `Resources/`.
-3. Tag `main` and create the release: `git tag v0.3.4 && git push origin v0.3.4`, then `gh release create v0.3.4`.
+3. Tag `main` and create the release: `git tag v0.3.5 && git push origin v0.3.5`, then `gh release create v0.3.5`.
 4. In the tap [`tissanr/homebrew-tap`](https://github.com/tissanr/homebrew-tap), put the tag archive's URL and its SHA-256 into `Formula/tilingmac.rb` (`curl -sL <url> | shasum -a 256`).
 
 ## License

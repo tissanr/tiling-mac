@@ -4,6 +4,11 @@ import CryptoKit
 import OSLog
 import TilingLayout
 
+/// The window server number of an Accessibility window. Private, but stable for many years and used
+/// by most window managers; without it, windows can only be matched by their frame.
+@_silgen_name("_AXUIElementGetWindow")
+private func axWindowNumber(_ element: AXUIElement, _ number: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 struct Display {
     let id: CGDirectDisplayID
     let persistentID: String
@@ -144,6 +149,12 @@ struct ManagedWindow {
     @discardableResult
     func move(to target: CGRect) -> Bool {
         guard !frame.isClose(to: target, tolerance: 1) else { return true }
+        // Apps that size in steps (Terminal rounds to whole text lines) never reach the tile exactly.
+        // Once such a window has settled for this tile, it is left alone until the tile or the window changes.
+        if let settled = Self.settled[id], settled.target.isClose(to: target, tolerance: 1),
+           frame.isClose(to: settled.result, tolerance: 1) {
+            return true
+        }
         var position = target.origin
         var size = target.size
         guard let axPosition = AXValueCreate(.cgPoint, &position),
@@ -200,11 +211,24 @@ struct ManagedWindow {
             }
         }
         // Apps that size in steps (Terminal rounds to whole text lines) overshoot slightly.
-        return actual.width <= target.width + Self.stepTolerance && actual.height <= target.height + Self.stepTolerance
+        let fits = actual.width <= target.width + Self.stepTolerance && actual.height <= target.height + Self.stepTolerance
+        if fits && actual.isClose(to: target, tolerance: Self.stepTolerance) {
+            Self.settled[id] = (target, actual)
+        } else {
+            Self.settled[id] = nil
+        }
+        return fits
     }
 
     private static let enhancedUserInterface = "AXEnhancedUserInterface"
     private static let stepTolerance: CGFloat = 24
+    /// The last tile of each window that the app could only approximate, and where the window ended up.
+    private static var settled: [CGWindowID: (target: CGRect, result: CGRect)] = [:]
+
+    /// Forgets windows that are no longer open.
+    static func forgetSettled(keeping ids: Set<CGWindowID>) {
+        settled = settled.filter { ids.contains($0.key) }
+    }
 
     private static let logger = Logger(subsystem: "local.tilingmac.app", category: "Move")
 
@@ -248,6 +272,16 @@ enum Windows {
         let frame: CGRect
     }
 
+    /// The window's frame when the window server shows it on screen right now, otherwise nil
+    /// (closed, minimised, behind another tab, on another Space, app hidden).
+    static func onscreenFrame(of id: CGWindowID) -> CGRect? {
+        guard let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+              let entry = info.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }),
+              (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true,
+              let bounds = entry[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: bounds)
+    }
+
     /// The window's current frame from the window server, or nil when the window no longer exists.
     static func currentFrame(of id: CGWindowID) -> CGRect? {
         guard let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
@@ -285,9 +319,9 @@ enum Windows {
                       element.attribute(kAXMinimizedAttribute) as? Bool != true,
                       element.attribute("AXFullScreen") as? Bool != true,
                       let frame = element.frame,
-                      let window = windows.first(where: {
-                          matched[$0.id] == nil && $0.frame.isClose(to: frame, tolerance: 2)
-                      }),
+                      let window = windows.first(where: { matched[$0.id] == nil && $0.id == element.windowNumber })
+                          // Without a number (or when it fails), the frame has to do.
+                          ?? windows.first(where: { matched[$0.id] == nil && $0.frame.isClose(to: frame, tolerance: 2) }),
                       let display = displays.max(by: {
                           $0.bounds.intersectionArea(with: frame) < $1.bounds.intersectionArea(with: frame)
                       }), !ids.isEmpty || display.bounds.intersectionArea(with: frame) > 0,
@@ -322,6 +356,12 @@ private extension AXUIElement {
     func isSettable(_ name: String) -> Bool {
         var result = DarwinBoolean(false)
         return AXUIElementIsAttributeSettable(self, name as CFString, &result) == .success && result.boolValue
+    }
+
+    var windowNumber: CGWindowID? {
+        var number: CGWindowID = 0
+        guard axWindowNumber(self, &number) == .success, number != 0 else { return nil }
+        return number
     }
 
     var origin: CGPoint? {

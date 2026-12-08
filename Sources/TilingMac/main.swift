@@ -50,6 +50,15 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private var finishReturningBy: TimeInterval = 0
     private var timer: Timer?
     private var shortcuts: GlobalShortcuts?
+    /// Windows missing from the scan that keep their place for now, and since when each is missing.
+    private var heldMissing: [CGWindowID: ManagedWindow] = [:]
+    private var missingSince: [CGWindowID: TimeInterval] = [:]
+    private static let missingGrace: TimeInterval = 3
+    /// Where windows that dropped out of the order were, so they get their place back when they return
+    /// (after the screen saver or a locked screen, for example), whatever the saved session says.
+    private var departed: [CGWindowID: (displayID: CGDirectDisplayID, workspace: Int, rank: Int)] = [:]
+    /// The screen is locked or the screen saver is running: the window list is useless meanwhile.
+    private var screenAway = false
     /// Commands that arrived while windows were settling; they run in order once a scan succeeds.
     private var deferredCommands: [(command: Command, displayID: CGDirectDisplayID?, deadline: TimeInterval)] = []
     private var deferredRetryScheduled = false
@@ -575,6 +584,17 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             return nil
         }
 
+        if Self.isScreenAway() {
+            screenAway = true
+            return nil
+        }
+        if screenAway {
+            // Windows come back in stages after unlocking; start the grace period afresh.
+            screenAway = false
+            missingSince = [:]
+            settleUntil = ProcessInfo.processInfo.systemUptime + 0.5
+            return nil
+        }
         guard ProcessInfo.processInfo.systemUptime >= settleUntil else { return nil }
         let connected = Display.connected()
         guard !connected.isEmpty else { return nil }
@@ -631,6 +651,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         renderWorkspaces()
         states = states.filter { id, _ in connected.contains { $0.id == id } }
         let groups = Dictionary(grouping: visible, by: \.displayID)
+        let held = heldWindows(visible: visible, on: connected)
+        heldMissing = held
         var changed: Set<CGDirectDisplayID> = []
 
         for display in connected {
@@ -638,24 +660,29 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             let ids = (groups[display.id] ?? []).map(\.id)
             let visibleIDs = Set(ids)
             let priorOrder = Set(state.order)
-            let retained = state.order.filter { visibleIDs.contains($0) || pendingReturnIDs.contains($0) }
             let additions = (groups[display.id] ?? []).filter { !priorOrder.contains($0.id) }
-            let arrivals = additions.enumerated().sorted { left, right in
-                let a = savedOrder(of: left.element, on: display)
-                let b = savedOrder(of: right.element, on: display)
-                return a == b ? left.offset < right.offset : a < b
-            }.map(\.element)
+            let merged = StackOrder.merged(
+                previous: state.order,
+                present: { visibleIDs.contains($0) || pendingReturnIDs.contains($0) },
+                held: { held[$0]?.displayID == display.id },
+                arrivals: additions.map { .init(id: $0.id, rank: departedRank(of: $0.id, on: display) ?? savedOrder(of: $0, on: display)) }
+            )
             // A rule wins over the saved rank, also when TilingMac restarts.
-            let mainArrivals = Set(arrivals.filter(isMainByRule).map(\.id))
-            let order = MainWindowRule.promoted(retained + arrivals.map(\.id), arrivals: arrivals.map(\.id),
-                                                isMain: mainArrivals.contains)
+            let mainArrivals = Set(additions.filter(isMainByRule).map(\.id))
+            let order = MainWindowRule.promoted(merged, arrivals: additions.map(\.id), isMain: mainArrivals.contains)
             if order != state.order || display.workArea != state.workArea {
                 changed.insert(display.id)
+            }
+            for (rank, id) in state.order.enumerated() where !order.contains(id) {
+                departed[id] = (display.id, activeWorkspace, rank)
             }
             state.order = order
             state.workArea = display.workArea
             states[display.id] = state
         }
+        let ordered = Set(states.values.flatMap(\.order))
+        let open = Set(windowRecords.values.map(\.window.id))
+        departed = departed.filter { id, _ in !ordered.contains(id) && open.contains(id) }
         recordCurrentPlacements()
         if followActivation && followApplicationActivation(onscreen: onscreen, revealed: revealed) {
             return nil
@@ -809,10 +836,56 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         })
     }
 
-    private func savedOrder(of window: ManagedWindow, on display: Display) -> Int {
-        guard let index = windowRecords[window.instanceKey]?.index else { return Int.max }
+    /// The place of a window that dropped out of this monitor's order earlier in this run.
+    private func departedRank(of id: CGWindowID, on display: Display) -> Int? {
+        guard let entry = departed[id], entry.displayID == display.id, entry.workspace == activeWorkspace else { return nil }
+        return entry.rank
+    }
+
+    /// The screen is locked or the screen saver covers it.
+    private static func isScreenAway() -> Bool {
+        if let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+           (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true {
+            return true
+        }
+        return !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.ScreenSaver.Engine").isEmpty
+    }
+
+    /// The window's last place on this monitor and workspace, nil when it has none.
+    private func savedOrder(of window: ManagedWindow, on display: Display) -> Int? {
+        guard let index = windowRecords[window.instanceKey]?.index else { return nil }
         let placement = session.windows[index].placement
-        return placement.workspace == activeWorkspace && placement.monitor == display.persistentID ? placement.order : Int.max
+        guard placement.workspace == activeWorkspace, placement.monitor == display.persistentID,
+              placement.order != Int.max else { return nil }
+        return placement.order
+    }
+
+    /// Windows of the order that this scan missed although they are still open and on screen,
+    /// for example because their app answered too late. They keep their place for a short while.
+    private func heldWindows(visible: [ManagedWindow], on connected: [Display]) -> [CGWindowID: ManagedWindow] {
+        let now = ProcessInfo.processInfo.systemUptime
+        let visibleIDs = Set(visible.map(\.id))
+        let parkedIDs = Set(workspaces.values.flatMap(\.parked).map(\.window.id))
+        let records = Dictionary(windowRecords.values.map { ($0.window.id, $0.window) }, uniquingKeysWith: { first, _ in first })
+        var held: [CGWindowID: ManagedWindow] = [:]
+        var since: [CGWindowID: TimeInterval] = [:]
+        for (displayID, state) in states {
+            for id in state.order where !visibleIDs.contains(id) && !parkedIDs.contains(id) {
+                guard let window = records[id], !window.app.isTerminated, !window.app.isHidden else { continue }
+                let start = missingSince[id] ?? now
+                guard now - start <= Self.missingGrace,
+                      let frame = Windows.onscreenFrame(of: id),
+                      let display = connected.first(where: { $0.id == displayID }),
+                      display.bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) else { continue }
+                held[id] = ManagedWindow(id: id, app: window.app, element: window.element, displayID: displayID, frame: frame)
+                since[id] = start
+            }
+        }
+        missingSince = since
+        if !held.isEmpty {
+            logger.debug("Holding the place of \(held.count, privacy: .public) briefly missing windows")
+        }
+        return held
     }
 
     private func recordCurrentPlacements() {
@@ -1023,13 +1096,15 @@ final class TilingApp: NSObject, NSApplicationDelegate {
 
     private func apply(_ displayIDs: Set<CGDirectDisplayID>) {
         let byID = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0) })
+        ManagedWindow.forgetSettled(keeping: Set(byID.keys).union(heldMissing.keys))
         let reported = constrainedApps.values.reduce(into: Set<String>()) { $0.formUnion($1) }
         for id in displayIDs {
             guard let state = states[id] else { continue }
-            let tiled = state.order.compactMap { byID[$0] }.filter { !isFloating($0) }
+            // A briefly missing window keeps its tile, so the others do not move in the meantime.
+            let tiled = state.order.compactMap { byID[$0] ?? heldMissing[$0] }.filter { !isFloating($0) }
             let frames = state.layout.frames(count: tiled.count, in: state.workArea, gap: gap)
             var constrained: Set<String> = []
-            for (window, frame) in zip(tiled, frames) where !window.move(to: frame) {
+            for (window, frame) in zip(tiled, frames) where byID[window.id] != nil && !window.move(to: frame) {
                 constrained.insert(window.app.localizedName ?? window.appKey ?? tr("An app", "Eine App"))
             }
             constrainedApps[id] = constrained.isEmpty ? nil : constrained

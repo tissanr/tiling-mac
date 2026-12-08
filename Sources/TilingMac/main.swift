@@ -54,6 +54,11 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private var heldMissing: [CGWindowID: ManagedWindow] = [:]
     private var missingSince: [CGWindowID: TimeInterval] = [:]
     private static let missingGrace: TimeInterval = 3
+    /// Where windows that dropped out of the order were, so they get their place back when they return
+    /// (after the screen saver or a locked screen, for example), whatever the saved session says.
+    private var departed: [CGWindowID: (displayID: CGDirectDisplayID, workspace: Int, rank: Int)] = [:]
+    /// The screen is locked or the screen saver is running: the window list is useless meanwhile.
+    private var screenAway = false
     /// Commands that arrived while windows were settling; they run in order once a scan succeeds.
     private var deferredCommands: [(command: Command, displayID: CGDirectDisplayID?, deadline: TimeInterval)] = []
     private var deferredRetryScheduled = false
@@ -579,6 +584,17 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             return nil
         }
 
+        if Self.isScreenAway() {
+            screenAway = true
+            return nil
+        }
+        if screenAway {
+            // Windows come back in stages after unlocking; start the grace period afresh.
+            screenAway = false
+            missingSince = [:]
+            settleUntil = ProcessInfo.processInfo.systemUptime + 0.5
+            return nil
+        }
         guard ProcessInfo.processInfo.systemUptime >= settleUntil else { return nil }
         let connected = Display.connected()
         guard !connected.isEmpty else { return nil }
@@ -649,7 +665,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
                 previous: state.order,
                 present: { visibleIDs.contains($0) || pendingReturnIDs.contains($0) },
                 held: { held[$0]?.displayID == display.id },
-                arrivals: additions.map { .init(id: $0.id, rank: savedOrder(of: $0, on: display)) }
+                arrivals: additions.map { .init(id: $0.id, rank: departedRank(of: $0.id, on: display) ?? savedOrder(of: $0, on: display)) }
             )
             // A rule wins over the saved rank, also when TilingMac restarts.
             let mainArrivals = Set(additions.filter(isMainByRule).map(\.id))
@@ -657,10 +673,16 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             if order != state.order || display.workArea != state.workArea {
                 changed.insert(display.id)
             }
+            for (rank, id) in state.order.enumerated() where !order.contains(id) {
+                departed[id] = (display.id, activeWorkspace, rank)
+            }
             state.order = order
             state.workArea = display.workArea
             states[display.id] = state
         }
+        let ordered = Set(states.values.flatMap(\.order))
+        let open = Set(windowRecords.values.map(\.window.id))
+        departed = departed.filter { id, _ in !ordered.contains(id) && open.contains(id) }
         recordCurrentPlacements()
         if followActivation && followApplicationActivation(onscreen: onscreen, revealed: revealed) {
             return nil
@@ -812,6 +834,21 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         monitorAttempts = Dictionary(uniqueKeysWithValues: monitorAttempts.compactMap { index, count in
             mapping[index].map { ($0, count) }
         })
+    }
+
+    /// The place of a window that dropped out of this monitor's order earlier in this run.
+    private func departedRank(of id: CGWindowID, on display: Display) -> Int? {
+        guard let entry = departed[id], entry.displayID == display.id, entry.workspace == activeWorkspace else { return nil }
+        return entry.rank
+    }
+
+    /// The screen is locked or the screen saver covers it.
+    private static func isScreenAway() -> Bool {
+        if let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+           (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true {
+            return true
+        }
+        return !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.ScreenSaver.Engine").isEmpty
     }
 
     /// The window's last place on this monitor and workspace, nil when it has none.

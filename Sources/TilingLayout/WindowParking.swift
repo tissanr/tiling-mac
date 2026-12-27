@@ -14,4 +14,13 @@ public enum WindowParking {
             return overlap.isNull || min(overlap.width, overlap.height) <= 2
         }
     }
+
+    /// Where a parked window goes when it is shown again on the screen with `bounds`: back to its old
+    /// place, or to the centre when that place is on another screen or is itself a hidden corner.
+    /// The corners lie just inside a screen, so being inside `bounds` is not enough.
+    public static func restoredOrigin(of frame: CGRect, bounds: CGRect, workArea: CGRect, screens: [CGRect]) -> CGPoint {
+        if bounds.contains(frame.origin), !isHidden(frame, on: screens) { return frame.origin }
+        return CGPoint(x: max(workArea.minX, workArea.midX - frame.width / 2),
+                       y: max(workArea.minY, workArea.midY - frame.height / 2))
+    }
 }

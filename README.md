@@ -63,8 +63,9 @@ On first launch, allow **TilingMac** under **System Settings → Privacy & Secur
 
 ## Using it
 
-**Left-click** a number to switch workspaces. **Right-click** opens the menu with the status, mirroring per monitor, **Floating apps**, **Always as main window**, **Window gap** and **Pause tiling**.
+**Left-click** a number to switch workspaces. **Right-click** opens the menu with the status, **Bring back a window**, mirroring per monitor, **Floating apps**, **Always as main window**, **Window gap** and **Pause tiling**.
 
+- **Bring back a window** lists every window that is hidden right now, with its workspace, and any window that got stuck outside the screens. Click one to show it on the active workspace, where it then belongs. If an app is marked *not responding*, macOS cannot move its window either; clicking it offers to quit and reopen the app.
 - **Window gap** applies between windows and to the screen edge. Choose 0, 3, 7, 12, 16 or 24 pt, or a custom value up to 64 pt. The default is 7 pt.
 - **Always as main window → Rule for the active window …** creates a rule for the window in front. The dialog shows its title and offers *Title contains*, *Title does not contain* or *All windows of the app*. For Teams calls, *title does not contain* with text that only appears in the title of the main Teams window works well.
 - **Paused**, TilingMac releases its global shortcuts and brings the windows of all workspaces back onto the screen. When you resume, they go back to their workspaces.

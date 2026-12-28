@@ -18,7 +18,7 @@ The app is in English, and in German when German is your first system language.
 
 ## Status
 
-**0.3.5.** Install it with Homebrew or build it from source. It has been used daily on an Apple silicon Mac with macOS 27 and three displays. The project targets macOS 13 or later.
+**0.3.6.** Install it with Homebrew or build it from source. It has been used daily on an Apple silicon Mac with macOS 27 and three displays. The project targets macOS 13 or later.
 
 - **Ten workspaces** with a clickable indicator in the menu bar. **1**, **2** and **3** are always shown; other numbers appear while their workspace is active or holds windows.
 - **Layouts per monitor and workspace.** Main window, ratio, rotation, mirroring and order can all be changed.
@@ -63,8 +63,9 @@ On first launch, allow **TilingMac** under **System Settings → Privacy & Secur
 
 ## Using it
 
-**Left-click** a number to switch workspaces. **Right-click** opens the menu with the status, mirroring per monitor, **Floating apps**, **Always as main window**, **Window gap** and **Pause tiling**.
+**Left-click** a number to switch workspaces. **Right-click** opens the menu with the status, **Bring back a window**, mirroring per monitor, **Floating apps**, **Always as main window**, **Window gap** and **Pause tiling**.
 
+- **Bring back a window** lists every window that is hidden right now, with its workspace, and any window that got stuck outside the screens. Click one to show it on the active workspace, where it then belongs. If an app is marked *not responding*, macOS cannot move its window either; clicking it offers to quit and reopen the app.
 - **Window gap** applies between windows and to the screen edge. Choose 0, 3, 7, 12, 16 or 24 pt, or a custom value up to 64 pt. The default is 7 pt.
 - **Always as main window → Rule for the active window …** creates a rule for the window in front. The dialog shows its title and offers *Title contains*, *Title does not contain* or *All windows of the app*. For Teams calls, *title does not contain* with text that only appears in the title of the main Teams window works well.
 - **Paused**, TilingMac releases its global shortcuts and brings the windows of all workspaces back onto the screen. When you resume, they go back to their workspaces.
@@ -109,7 +110,7 @@ swift test
 
 1. Raise the version in `AppInfo.plist` (`CFBundleShortVersionString` and `CFBundleVersion`).
 2. The icon is drawn by `scripts/make-icon.swift`. After changing it, run `make icon` and commit `Resources/`.
-3. Tag `main` and create the release: `git tag v0.3.5 && git push origin v0.3.5`, then `gh release create v0.3.5`.
+3. Tag `main` and create the release: `git tag v0.3.6 && git push origin v0.3.6`, then `gh release create v0.3.6`.
 4. In the tap [`tissanr/homebrew-tap`](https://github.com/tissanr/homebrew-tap), put the tag archive's URL and its SHA-256 into `Formula/tilingmac.rb` (`curl -sL <url> | shasum -a 256`).
 
 ## License

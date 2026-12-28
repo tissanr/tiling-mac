@@ -27,7 +27,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private var pendingMonitors: Set<Int> = []
     private var monitorAttempts: [Int: Int] = [:]
     private static let monitorAttemptLimit = 3
-    private var lastScan: Set<String> = []
+    private var scans = ScanHistory()
     /// Tabs that replaced another tab of the same window in the last scan (old window → new window).
     private var tabSuccessors: [CGWindowID: CGWindowID] = [:]
     /// When each window was last on screen, so a tab switch that spans two scans is still recognised.
@@ -76,6 +76,15 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     private let menu = NSMenu()
     private let floatingAppsMenu = NSMenu()
     private let mirrorMenu = NSMenu()
+    private let hiddenWindowsMenu = NSMenu()
+    /// The app that was just restarted from the menu and whose window is still to be shown.
+    private var reopened: (pid: pid_t, deadline: TimeInterval)?
+    /// A window the menu offers to bring back. `workspace` is nil when no workspace knows it.
+    private struct HiddenWindow {
+        let app: NSRunningApplication
+        let window: ManagedWindow?
+        let workspace: Int?
+    }
     private let gapMenu = NSMenu()
     private let mainRulesMenu = NSMenu()
     private static let mainRulesKey = "mainWindowRules"
@@ -176,6 +185,10 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             workspaceMenuItems.append(entry)
         }
         menu.addItem(workspaceEntry)
+        let hiddenEntry = NSMenuItem(title: tr("Bring back a window", "Fenster zurückholen"), action: nil, keyEquivalent: "")
+        hiddenWindowsMenu.autoenablesItems = false
+        hiddenEntry.submenu = hiddenWindowsMenu
+        menu.addItem(hiddenEntry)
         let floatingEntry = NSMenuItem(title: tr("Floating apps", "Schwebende Apps"), action: nil, keyEquivalent: "")
         floatingEntry.submenu = floatingAppsMenu
         rebuildFloatingAppsMenu()
@@ -264,7 +277,191 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             }
         }
         updateMirrorMenu()
+        updateHiddenWindowsMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.isFlipped ? button.bounds.maxY : button.bounds.minY), in: button)
+    }
+
+    /// Lists the windows of the other workspaces and those that got stuck outside the screens.
+    private func updateHiddenWindowsMenu() {
+        hiddenWindowsMenu.removeAllItems()
+        var entries: [HiddenWindow] = []
+        if AXIsProcessTrusted() {
+            for number in WorkspaceCommand.numbers {
+                for entry in workspaces[number]?.parked ?? [] where entry.window.exists {
+                    entries.append(HiddenWindow(app: entry.window.app, window: entry.window, workspace: number))
+                }
+            }
+            let known = Set(workspaces.values.flatMap(\.parked).map(\.window.id))
+            entries += Windows.strays(on: Display.connected(), known: known).map {
+                HiddenWindow(app: $0.app, window: $0.window, workspace: nil)
+            }
+        }
+        for entry in entries {
+            let item = NSMenuItem(title: label(of: entry), action: #selector(bringBackWindow), keyEquivalent: "")
+            item.target = self
+            item.representedObject = entry
+            hiddenWindowsMenu.addItem(item)
+        }
+        if entries.isEmpty {
+            let title = AXIsProcessTrusted() ? tr("No hidden windows", "Keine ausgeblendeten Fenster")
+                : tr("Accessibility access is missing", "Freigabe für Bedienungshilfen fehlt")
+            let none = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            hiddenWindowsMenu.addItem(none)
+        }
+    }
+
+    private func label(of entry: HiddenWindow) -> String {
+        var label = entry.app.localizedName ?? tr("Unknown app", "Unbekannte App")
+        let responding = Windows.isResponding(entry.app.processIdentifier)
+        if responding, let title = entry.window?.title, !title.isEmpty, title != label {
+            label += " – " + (title.count > 50 ? title.prefix(50) + "…" : title)
+        }
+        if let number = entry.workspace { label += tr(" (workspace \(number))", " (Arbeitsfläche \(number))") }
+        if !responding { label += tr(" · not responding", " · reagiert nicht") }
+        return label
+    }
+
+    @objc private func bringBackWindow(_ item: NSMenuItem) {
+        guard let entry = item.representedObject as? HiddenWindow else { return }
+        guard Windows.answers(entry.app.processIdentifier, within: 1) else {
+            offerRelaunch(of: entry.app)
+            return
+        }
+        // The app may have started to answer only now.
+        guard let window = entry.window ?? Windows.strays(on: Display.connected(), known: [])
+            .first(where: { $0.app.processIdentifier == entry.app.processIdentifier })?.window else {
+            reportIssue(tr("The window is no longer there.", "Das Fenster ist nicht mehr da."))
+            return
+        }
+        bringBack(window, from: entry.workspace)
+    }
+
+    /// Shows a hidden window on the active workspace, which it belongs to from then on.
+    private func bringBack(_ window: ManagedWindow, from number: Int?) {
+        let connected = Display.connected()
+        let parked = number.flatMap { workspaces[$0]?.parked.first { $0.window.matches(window) } }
+        guard restore(parked ?? ParkedWindow(window: window, hiddenFrame: window.frame), on: connected) else {
+            reportIssue(tr("The window could not be moved.", "Das Fenster ließ sich nicht verschieben."))
+            return
+        }
+        if let number { workspaces[number]?.parked.removeAll { $0.window.matches(window) } }
+        guard !paused else {
+            // It returns to its own workspace when tiling resumes.
+            saveSession()
+            window.focus()
+            return
+        }
+        if let number, number != activeWorkspace {
+            for display in Array((workspaces[number]?.displays ?? [:]).keys) {
+                workspaces[number]?.displays[display]?.order.removeAll { $0 == window.id }
+            }
+            if workspaces[number]?.lastFocus?.matches(window) == true { workspaces[number]?.lastFocus = nil }
+        }
+        let display = connected.first { $0.id == window.displayID } ?? connected.first
+        if let app = window.appKey, let display {
+            // Assign it before the next scan, which would otherwise hide it again.
+            let index = windowRecords[window.instanceKey]?.index ?? bind(window, app: app, on: display)
+            if session.windows[index].placement.workspace != activeWorkspace {
+                session.windows[index].placement.workspace = activeWorkspace
+                session.windows[index].placement.order = Int.max
+            }
+        }
+        workspaces[activeWorkspace, default: Workspace()].lastFocus = window
+        returningWindows.append(window)
+        saveSession()
+        reportIssue(nil)
+        focusAfterSwitch = true
+        let now = ProcessInfo.processInfo.systemUptime
+        finishReturningBy = now + 0.35
+        settleUntil = now + 0.06
+        scheduleWorkspaceRefresh()
+    }
+
+    /// An app that ignores macOS cannot be moved by anyone. Restarting it is the only way out.
+    private func offerRelaunch(of app: NSRunningApplication) {
+        guard let url = app.bundleURL else { return }
+        let name = app.localizedName ?? url.deletingPathExtension().lastPathComponent
+        let alert = NSAlert()
+        alert.messageText = tr("\(name) is not responding", "\(name) reagiert nicht")
+        alert.informativeText = tr(
+            "TilingMac cannot move its window until the app is restarted. If it does not quit by itself, it is forced to. Unsaved changes in \(name) can be lost.",
+            "TilingMac kann das Fenster erst nach einem Neustart der App verschieben. Beendet sie sich nicht selbst, wird sie dazu gezwungen. Nicht gesicherte Änderungen in \(name) können verloren gehen.")
+        alert.addButton(withTitle: tr("Cancel", "Abbrechen"))
+        alert.addButton(withTitle: tr("Quit and reopen", "Beenden und neu öffnen"))
+        if #available(macOS 14, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        app.terminate()
+        relaunch(app, name: name, at: url, forceAfter: 3, giveUpAfter: 10)
+    }
+
+    private func relaunch(
+        _ app: NSRunningApplication, name: String, at url: URL, forceAfter: TimeInterval?, giveUpAfter: TimeInterval
+    ) {
+        if app.isTerminated {
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { [weak self] app, error in
+                DispatchQueue.main.async {
+                    if let app {
+                        self?.reopened = (app.processIdentifier, ProcessInfo.processInfo.systemUptime + 20)
+                    }
+                    guard let error else { return }
+                    self?.reportIssue(tr("\(name) could not be reopened: ", "\(name) ließ sich nicht wieder öffnen: ") + error.localizedDescription)
+                }
+            }
+            return
+        }
+        var force = forceAfter
+        if let remaining = forceAfter, remaining <= 0 {
+            // An app that answers again may be asking whether to save, so it is left alone.
+            guard !Windows.answers(app.processIdentifier, within: 0.5) else {
+                reportIssue(tr("\(name) is responding again and was not forced to quit.",
+                               "\(name) reagiert wieder und wurde nicht zwangsweise beendet."))
+                return
+            }
+            Windows.forceQuit(app)
+            force = nil
+        }
+        guard giveUpAfter > 0 else {
+            reportIssue(tr("\(name) could not be quit.", "\(name) ließ sich nicht beenden."))
+            return
+        }
+        let step: TimeInterval = 0.5
+        DispatchQueue.main.asyncAfter(deadline: .now() + step) { [weak self] in
+            self?.relaunch(app, name: name, at: url, forceAfter: force.map { $0 - step }, giveUpAfter: giveUpAfter - step)
+        }
+    }
+
+    /// The window of a reopened app goes back to its old workspace as soon as it appears. The user asked
+    /// for it, so it is shown on the active workspace instead.
+    private func showReopenedApp() {
+        guard let app = reopened else { return }
+        guard ProcessInfo.processInfo.systemUptime < app.deadline else {
+            reopened = nil
+            return
+        }
+        if windows.contains(where: { $0.app.processIdentifier == app.pid }) {
+            reopened = nil
+            return
+        }
+        for number in WorkspaceCommand.numbers where number != activeWorkspace {
+            guard let entry = workspaces[number]?.parked.first(where: { $0.window.app.processIdentifier == app.pid })
+            else { continue }
+            reopened = nil
+            bringBack(entry.window, from: number)
+            return
+        }
+    }
+
+    /// Names the apps among `entries` that do not respond, nil when all of them do.
+    private func notResponding(_ entries: [ParkedWindow]) -> String? {
+        let names = Set(entries.filter { !$0.window.isResponding }.map { $0.window.app.localizedName ?? "?" })
+        guard !names.isEmpty else { return nil }
+        return tr("Not responding, windows stay hidden: ", "Reagiert nicht, Fenster bleiben ausgeblendet: ")
+            + names.sorted().joined(separator: ", ")
     }
 
     @objc private func selectWorkspace(_ item: NSMenuItem) {
@@ -541,10 +738,12 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     @objc private func togglePause() {
         paused.toggle()
         if paused {
+            scans.pause()
             // Workspaces cannot be switched while paused, so every window has to be reachable.
             // On resume, windows that belong to another workspace are parked again.
             let failed = restoreAllParkedWindows(on: Display.connected())
-            reportIssue(failed > 0 ? tr("\(failed) windows could not be shown.", "\(failed) Fenster ließen sich nicht einblenden.") : nil)
+            reportIssue(notResponding(workspaces.values.flatMap(\.parked))
+                ?? (failed > 0 ? tr("\(failed) windows could not be shown.", "\(failed) Fenster ließen sich nicht einblenden.") : nil))
         }
         refresh(force: !paused)
     }
@@ -697,8 +896,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         let previouslySeen = Set(session.windows.map(\.instance))
         let known = scanned.filter { previouslySeen.contains($0.instanceKey) }
         let new = scanned.filter { !previouslySeen.contains($0.instanceKey) }
-        let previousScan = lastScan
-        lastScan = Set(scanned.map(\.instanceKey))
+        let lastScan = Set(scanned.map(\.instanceKey))
+        let previousScan = scans.record(lastScan)
         var visible: [CGWindowID: ManagedWindow] = [:]
         let parkedKeys = Set(parked.map(\.1.window.instanceKey))
         let returningKeys = Set(returningWindows.map(\.instanceKey))
@@ -930,6 +1129,7 @@ final class TilingApp: NSObject, NSApplicationDelegate {
     }
 
     private func restore(_ entry: ParkedWindow, on connected: [Display]) -> Bool {
+        guard entry.window.isResponding else { return false }
         let index = windowRecords[entry.window.instanceKey]?.index
         let preferred = index.map { session.windows[$0].placement.monitor }
         guard entry.restore(on: connected, preferred: preferred) else { return false }
@@ -1082,15 +1282,17 @@ final class TilingApp: NSObject, NSApplicationDelegate {
             }
         }
         retryStuckWindows()
+        showReopenedApp()
     }
 
-    /// Windows of the active workspace that could not be brought back are retried a few times.
+    /// Windows of the active workspace that could not be brought back are retried, first every second
+    /// and then less often, until their app responds again.
     private func retryStuckWindows() {
         let now = ProcessInfo.processInfo.systemUptime
         guard workspaces[activeWorkspace]?.parked.isEmpty == false,
-              activeRestoreRetries < 5, now >= nextActiveRestore else { return }
+              now >= nextActiveRestore else { return }
         activeRestoreRetries += 1
-        nextActiveRestore = now + 1
+        nextActiveRestore = now + (activeRestoreRetries < 5 ? 1 : 10)
         restoreWorkspace(activeWorkspace, focusing: false)
     }
 
@@ -1263,7 +1465,8 @@ final class TilingApp: NSObject, NSApplicationDelegate {
         }
         workspaces[number, default: Workspace()].parked = failed
         saveSession()
-        reportIssue(failed.isEmpty ? nil : tr("A window could not be shown. Click the number again.", "Fenster ließ sich nicht einblenden. Erneut auf die Zahl klicken."))
+        reportIssue(failed.isEmpty ? nil : notResponding(failed)
+            ?? tr("A window could not be shown. Click the number again.", "Fenster ließ sich nicht einblenden. Erneut auf die Zahl klicken."))
         if focusing { focusAfterSwitch = true }
         finishReturningBy = ProcessInfo.processInfo.systemUptime + 0.35
         settleUntil = ProcessInfo.processInfo.systemUptime + 0.06

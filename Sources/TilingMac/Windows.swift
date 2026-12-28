@@ -103,11 +103,17 @@ struct ManagedWindow {
 
     var exists: Bool {
         guard !app.isTerminated else { return false }
+        guard isResponding else { return true }
         // A busy app answers with a timeout, which counts as still open.
         AXUIElementSetMessagingTimeout(element, 0.15)
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value)
         return result != .invalidUIElement
+    }
+
+    /// False when the app has not answered the last few scans. Its windows cannot be moved then.
+    var isResponding: Bool {
+        Windows.isResponding(app.processIdentifier)
     }
 
     func at(_ frame: CGRect) -> ManagedWindow {
@@ -253,19 +259,33 @@ struct ParkedWindow {
         guard let display = displays.first(where: { $0.persistentID == preferred })
             ?? displays.first(where: { $0.bounds.contains(window.frame.origin) })
             ?? displays.first else { return false }
-        let area = display.workArea
-        let original = window.frame.origin
-        let fitsOrigin = display.bounds.contains(original)
-        let origin = fitsOrigin ? original : CGPoint(
-            x: max(area.minX, area.midX - window.frame.width / 2),
-            y: max(area.minY, area.midY - window.frame.height / 2)
-        )
+        let screens = displays.map(\.bounds)
+        let origin = WindowParking.restoredOrigin(
+            of: window.frame, bounds: display.bounds, workArea: display.workArea, screens: screens)
         guard window.setOrigin(origin), let actual = window.element.origin else { return false }
-        return !WindowParking.isHidden(CGRect(origin: actual, size: window.frame.size), on: displays.map(\.bounds))
+        return !WindowParking.isHidden(CGRect(origin: actual, size: window.frame.size), on: screens)
     }
 }
 
 enum Windows {
+    /// How many scans in a row each app left unanswered.
+    private static var timeouts: [pid_t: Int] = [:]
+    private static let timeoutLimit = 3
+
+    /// False when the app has ignored several scans in a row. One late answer does not count.
+    static func isResponding(_ pid: pid_t) -> Bool {
+        timeouts[pid, default: 0] < timeoutLimit
+    }
+
+    /// Asks the app right now and waits up to `timeout` seconds for the answer.
+    static func answers(_ pid: pid_t, within timeout: Float) -> Bool {
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, timeout)
+        let answered = application.read(kAXWindowsAttribute).result != .cannotComplete
+        if answered { timeouts[pid] = nil }
+        return answered
+    }
+
     private struct OnscreenWindow {
         let id: CGWindowID
         let pid: pid_t
@@ -306,13 +326,16 @@ enum Windows {
         }
 
         let byPID = Dictionary(grouping: onscreen, by: \.pid)
+        if ids.isEmpty { timeouts = timeouts.filter { byPID[$0.key] != nil } }
         var matched: [CGWindowID: ManagedWindow] = [:]
         for (pid, windows) in byPID {
             guard let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
                   !app.isHidden, pid != ProcessInfo.processInfo.processIdentifier else { continue }
             let application = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(application, 0.15)
-            guard let elements = application.attribute(kAXWindowsAttribute) as? [AXUIElement] else { continue }
+            let answer = application.read(kAXWindowsAttribute)
+            timeouts[pid] = answer.result == .cannotComplete ? timeouts[pid, default: 0] + 1 : nil
+            guard let elements = answer.value as? [AXUIElement] else { continue }
 
             for element in elements {
                 guard element.attribute(kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
@@ -336,6 +359,42 @@ enum Windows {
         return onscreen.compactMap { matched[$0.id] }
     }
 
+    /// Ends the app at once. `forceTerminate()` is not enough: for Chrome and Brave, stuck so that
+    /// they ignored Accessibility and Apple Events, it returned true and left them running.
+    static func forceQuit(_ app: NSRunningApplication) {
+        guard !app.isTerminated, app.processIdentifier > 0 else { return }
+        kill(app.processIdentifier, SIGKILL)
+    }
+
+    /// Windows outside every screen that are not in `known`, for example because their app did not
+    /// answer when TilingMac started. `window` is nil when the app does not answer now either.
+    static func strays(
+        on displays: [Display], known: Set<CGWindowID>
+    ) -> [(id: CGWindowID, app: NSRunningApplication, window: ManagedWindow?)] {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
+        let screens = displays.map(\.bounds)
+        let outside = info.compactMap { entry -> (id: CGWindowID, app: NSRunningApplication)? in
+            guard (entry[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  let id = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value, !known.contains(id),
+                  let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds),
+                  min(frame.width, frame.height) >= 100, WindowParking.isHidden(frame, on: screens),
+                  let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular
+            else { return nil }
+            return (id, app)
+        }
+        guard !outside.isEmpty else { return [] }
+        let managed = visible(on: displays, recovering: Set(outside.map(\.id))) ?? []
+        return outside.compactMap { id, app in
+            let window = managed.first { $0.id == id }
+            // A window that an answering app does not list as a standard window is not ours to move.
+            guard window != nil || !isResponding(app.processIdentifier) else { return nil }
+            return (id, app, window)
+        }
+    }
+
     static func focused(in windows: [ManagedWindow]) -> ManagedWindow? {
         guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
         let application = AXUIElementCreateApplication(app.processIdentifier)
@@ -347,10 +406,14 @@ enum Windows {
 }
 
 private extension AXUIElement {
-    func attribute(_ name: String) -> CFTypeRef? {
+    func read(_ name: String) -> (result: AXError, value: CFTypeRef?) {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(self, name as CFString, &value) == .success else { return nil }
-        return value
+        let result = AXUIElementCopyAttributeValue(self, name as CFString, &value)
+        return (result, result == .success ? value : nil)
+    }
+
+    func attribute(_ name: String) -> CFTypeRef? {
+        read(name).value
     }
 
     func isSettable(_ name: String) -> Bool {

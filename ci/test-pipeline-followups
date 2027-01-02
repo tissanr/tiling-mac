@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Tests for ci/pipeline-followups: unit tests of what counts, the real command
+against a fake `gh`, and the reviewer job's own block that extracts and runs it."""
+
+import contextlib
+import io
+import json
+import os
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+COMMAND = HERE / "pipeline-followups"
+guard = runpy.run_path(str(HERE / "merge-reviewed"))
+tool = runpy.run_path(str(COMMAND))
+
+REPO, BOT, DEV = "owner/name", "tiling-mac-pipeline[bot]", "d" * 40
+BEFORE, AFTER = "2027-01-02T08:00:00Z", "2027-01-20T08:00:00Z"  # around app_since
+OPEN = dict(severity="non-blocking", file="ci/x", line=3, problem="p", fix="f")
+BLOCKING = dict(OPEN, severity="blocking")
+
+
+def registry_toml(since=None):
+    ids, identity = ("7", "app") if since else ("0", "owner")
+    line = f'app_since = "{since}"\n' if since else ""
+    return f'owner = "owner"\nidentity = "{identity}"\n{line}[app]\nid = {ids}\ninstallation = {ids}\nbot = "{BOT}"\n'
+
+
+def pull(number, merged="2027-01-02T10:00:00Z", base="dev", state="closed"):
+    return {"number": number, "state": state, "merged_at": merged, "base": {"ref": base},
+            "created_at": "2026-12-20T10:00:00Z", "merge_commit_sha": f"{number:040x}"}
+
+
+ids = iter(range(1000, 10**6))
+
+
+def comment(number, body, login="owner", at=BEFORE):
+    n = next(ids)
+    return {"id": n, "body": body, "user": {"login": login}, "created_at": at,
+            "html_url": f"https://github.test/{REPO}/pull/{number}#issuecomment-{n}",
+            "issue_url": f"https://api.github.test/repos/{REPO}/issues/{number}"}
+
+
+def review(number, *findings, vendor="Claude m", login="owner", at=BEFORE, ci_runs=True):
+    record = dict(head="a" * 40, base="b" * 40, ci="pass", summary="s", findings=list(findings))
+    if ci_runs:
+        record["ci_runs"] = [dict(result="pass", failures=[])]
+    return comment(number, f"Review-by: {vendor} (review job)\nPipeline-review: {json.dumps(record)}", login, at)
+
+
+def issue(number, title="x", body="", state="open", **extra):
+    return dict(number=number, title=title, body=body, state=state, **extra)
+
+
+class Rules(unittest.TestCase):
+    reg = guard["registry"](registry_toml())
+
+    def entry(self, *comments, reg=None):
+        return tool["entry"](guard, pull(5), list(comments), "owner", reg or self.reg)
+
+    def test_findings_of_any_review_count_and_links_keep_their_order(self):
+        first, fixed, second = review(5, OPEN), comment(5, "Fixed-by: GPT m\n- fixed"), review(5)
+        self.assertEqual(self.entry(first, fixed, second),
+                         {"number": 5, "merge_commit": f"{5:040x}", "reviews": [first["html_url"], second["html_url"]],
+                          "fixed_by": [fixed["html_url"]]})
+
+    def test_no_review_or_no_findings(self):
+        for comments in ([], [comment(5, "hello")], [review(5), review(5)], [review(5, OPEN, login="other")],
+                         [comment(5, "Fixed-by: GPT m")]):
+            self.assertIsNone(self.entry(*comments))
+
+    def test_a_record_from_before_ci_runs_counts(self):
+        self.assertIsNotNone(self.entry(review(5, OPEN, ci_runs=False)))
+
+    def test_a_record_that_cannot_be_read_does_not_count(self):
+        for body in ("Review-by: m", "Review-by: m\nPipeline-review: {", 'Review-by: m\nPipeline-review: {"findings":[1]}',
+                     "Review-by: m\nPipeline-review: []"):
+            with self.subTest(body=body):
+                with contextlib.redirect_stderr(io.StringIO()) as warned:
+                    self.assertIsNone(self.entry(comment(5, body)))
+                    # It does not hide the findings of another review, and keeps its link.
+                    self.assertEqual(len(self.entry(review(5, OPEN), comment(5, body))["reviews"]), 2)
+                self.assertIn("cannot read the review record", warned.getvalue())
+
+    def test_none_answers_only_from_the_identity(self):
+        def none(login, at=BEFORE):
+            return comment(5, "Follow-ups: none\nrun 1", login, at)
+
+        self.assertIsNone(self.entry(review(5, OPEN), none("owner")))
+        self.assertIsNotNone(self.entry(review(5, OPEN), none("other")))
+        self.assertIsNotNone(self.entry(review(5, OPEN), comment(5, "not yet Follow-ups: none")))
+        app = guard["registry"](registry_toml("2027-01-15T12:00:00Z"))
+        later = review(5, OPEN, login=BOT, at=AFTER)
+        self.assertIsNone(self.entry(later, none(BOT, AFTER), reg=app))
+        self.assertIsNotNone(self.entry(later, none("owner", AFTER), reg=app))
+        # A review under the owner's login after app_since is not the identity's.
+        self.assertIsNone(self.entry(review(5, OPEN, at=AFTER), reg=app))
+        # The owner's sessions answer a review under their own login.
+        by_owner = self.entry(later, comment(5, "Fixed-by: Grok m", "owner", AFTER), reg=app)
+        self.assertEqual(len(by_owner["fixed_by"]), 1)
+
+    def test_issues_that_answer(self):
+        marker = "text\n<!-- pipeline-followups: #5 -->\n"
+        for answered in (issue(9, body=marker), issue(9, body=marker, state="closed"), issue(9, "Follow-ups from #5")):
+            self.assertTrue(tool["has_issue"](5, [answered]), answered)
+        for other in (issue(9, "Follow-ups from #55"), issue(9, "Follow-ups from #5 and #6"),
+                      issue(9, body="<!-- pipeline-followups: #55 -->"), issue(9, body=None),
+                      issue(9, "Follow-ups from #5", marker, pull_request={})):
+            self.assertFalse(tool["has_issue"](5, [other]), other)
+
+    def test_what_was_merged_from_the_start_date_on(self):
+        for pr, listed in ((pull(1, "2027-01-02T00:00:00Z"), True), (pull(1, "2027-01-01T23:59:59Z"), False),
+                           (pull(1, None), False), (pull(1, base="main"), False)):
+            self.assertEqual(tool["merged_into_dev"](guard, pr), listed, pr)
+
+
+# Answers GET only, pages as GitHub does, and like gh gives the first page without --paginate.
+FAKE_GH = r'''#!/usr/bin/env python3
+import base64, json, os, sys
+from urllib.parse import parse_qs, urlsplit
+state = json.load(open(os.environ["FAKE_GITHUB"]))
+args = sys.argv[1:]
+with open(os.environ["FAKE_GITHUB"] + ".calls", "a") as log:
+    log.write(json.dumps(args) + "\n")
+if args[0] != "api" or set(args[2:]) - {"--paginate", "--slurp"}:
+    sys.exit("write or unknown call: " + " ".join(args))
+url = urlsplit(args[1])
+path, query = url.path, {k: v[0] for k, v in parse_qs(url.query).items()}
+broken = state.get("broken")
+if broken and broken[0] in args[1]:
+    if broken[1] == "fail":
+        print('[[{"number":1}')
+        sys.exit("HTTP 502")
+    print(broken[1])
+    sys.exit(0)
+
+def page(items):
+    size = int(query.get("per_page", 30))
+    pages = [items[i:i + size] for i in range(0, len(items), size)] or [[]]
+    print(json.dumps(pages if "--paginate" in args and "--slurp" in args else pages[0]))
+
+root = "repos/owner/name"
+if path == root:
+    print(json.dumps({"owner": {"login": "owner"}}))
+elif path == root + "/git/ref/heads/dev":
+    print(json.dumps({"object": {"sha": "d" * 40}}))
+elif path == root + "/contents/pipeline/registry.toml" and query["ref"] == "d" * 40:
+    print(json.dumps({"content": base64.b64encode(state["registry"].encode()).decode()}))
+elif path == root + "/pulls":
+    page([p for p in state["pulls"] if p["state"] == query.get("state", "open")
+          and query.get("base", p["base"]["ref"]) == p["base"]["ref"]])
+elif path.startswith(root + "/pulls/"):
+    found = [p for p in state["pulls"] if str(p["number"]) == path.rsplit("/", 1)[1]]
+    if not found:
+        sys.exit("gh: Not Found (HTTP 404)")
+    print(json.dumps(found[0]))
+elif path == root + "/issues":
+    page([i for i in state["issues"] if query.get("state", "open") in ("all", i["state"])])
+elif path == root + "/issues/comments":
+    page([c for c in state["comments"] if c["created_at"] >= query.get("since", "")])
+elif path.startswith(root + "/issues/") and path.endswith("/comments"):
+    page([c for c in state["comments"] if c["issue_url"].split("/")[-1] == path.split("/")[-2]])
+else:
+    sys.exit("unexpected endpoint: " + args[1])
+'''
+
+
+class Fake(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "bin").mkdir()
+        (self.root / "bin/gh").write_text(FAKE_GH)
+        (self.root / "bin/gh").chmod(0o755)
+
+    def github(self, pulls, comments=(), issues=(), **extra):
+        state = dict(pulls=pulls, comments=list(comments), issues=list(issues), registry=registry_toml(), **extra)
+        (self.root / "github.json").write_text(json.dumps(state))
+        (self.root / "github.json.calls").unlink(missing_ok=True)
+
+    def env(self):
+        return dict(os.environ, PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                    FAKE_GITHUB=str(self.root / "github.json"))
+
+    def calls(self):
+        return [json.loads(line)[1] for line in (self.root / "github.json.calls").read_text().splitlines()]
+
+
+class Command(Fake):
+    def run_command(self, *args, script=COMMAND):
+        return subprocess.run([sys.executable, str(script), "--repo", REPO, *args], text=True, capture_output=True,
+                              env=self.env())
+
+    def listed(self, *args):
+        done = self.run_command(*args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.warnings = done.stderr
+        return [p["number"] for p in json.loads(done.stdout)["pull_requests"]]
+
+    def test_listed_and_not_listed(self):
+        pulls = [pull(1, "2027-01-03T10:00:00Z"), pull(2, "2027-01-02T09:00:00Z"), pull(3, "2027-01-02T11:00:00Z"),
+                 pull(4, None), pull(5), pull(6), pull(7, "2027-01-01T23:59:59Z"), pull(8, base="main")]
+        # 1: merged by the owner after a pass with an open finding.
+        owner_merge = review(1, OPEN, vendor="Claude m (review job)")
+        # 2: merged by the job. 3: merged although the review asked for changes.
+        by_job, changes, fixed = review(2, OPEN, vendor="GPT m"), review(3, BLOCKING), comment(3, "Fixed-by: GPT m")
+        others = [review(n, OPEN) for n in (4, 7, 8)] + [review(6), comment(5, "Looks fine to me")]
+        self.github(pulls, [owner_merge, by_job, changes, fixed, *others])
+        done = self.run_command()
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(json.loads(done.stdout), {"pull_requests": [  # oldest merge first
+            {"number": 2, "merge_commit": f"{2:040x}", "reviews": [by_job["html_url"]], "fixed_by": []},
+            {"number": 3, "merge_commit": f"{3:040x}", "reviews": [changes["html_url"]], "fixed_by": [fixed["html_url"]]},
+            {"number": 1, "merge_commit": f"{1:040x}", "reviews": [owner_merge["html_url"]], "fixed_by": []}]})
+
+    def test_answered(self):
+        pulls = [pull(n) for n in range(1, 8)]
+        comments = [review(n, OPEN) for n in range(1, 8)]
+        comments += [comment(4, "Follow-ups: none\nrun x"), comment(5, "Follow-ups: none", "stranger")]
+        issues = [issue(101, "Findings", "<!-- pipeline-followups: #1 -->"),
+                  issue(102, "Findings", "<!-- pipeline-followups: #2 -->", state="closed"),
+                  issue(103, "Follow-ups from #3", state="closed"),
+                  issue(106, "Follow-ups from #6", pull_request={}), issue(107, "Follow-ups from #77")]
+        self.github(pulls, comments, issues)
+        self.assertEqual(self.listed(), [5, 6, 7])
+        for number, expected in ((1, []), (2, []), (3, []), (4, []), (5, [5]), (7, [7])):
+            with self.subTest(number=number):
+                self.assertEqual(self.listed(str(number)), expected)
+
+    def test_one_number_checks_only_that_one(self):
+        self.github([pull(1), pull(2), pull(4, None), pull(8, base="main"), pull(9, state="open", merged=None)],
+                    [review(n, OPEN) for n in (1, 2, 4, 8, 9)])
+        self.assertEqual(self.listed("2"), [2])
+        self.assertNotIn(f"repos/{REPO}/pulls/1", " ".join(self.calls()))
+        for number in ("4", "8", "9"):
+            self.assertEqual(self.listed(number), [])
+        done = self.run_command("3")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("HTTP 404", done.stderr)
+
+    def test_more_than_one_page(self):
+        pulls = [pull(n) for n in range(1, 251)]
+        comments = [comment(n, "noise") for n in range(1, 251)]
+        comments += [review(n, OPEN) for n in (1, 150, 250)] + [comment(150, "Follow-ups: none")]
+        issues = [issue(1000 + n) for n in range(150)] + [issue(2000, "Follow-ups from #1", state="closed")]
+        self.github(pulls, comments, issues)
+        self.assertEqual(self.listed(), [250])
+        # One listing each, not one request per pull request.
+        self.assertEqual(len(self.calls()), 6)
+        self.github(pulls, [comment(2, "noise") for _ in range(120)] + [review(2, OPEN)])
+        self.assertEqual(self.listed("2"), [2])
+
+    def test_a_record_that_cannot_be_read_is_named(self):
+        bad = comment(1, "Review-by: Claude m (review job)\nPipeline-review: {")
+        self.github([pull(1)], [bad])
+        self.assertEqual(self.listed(), [])
+        self.assertIn(bad["html_url"], self.warnings)
+
+    def test_app_identity(self):
+        later = review(1, OPEN, login=BOT, at=AFTER)
+        self.github([pull(1, AFTER)], [later, review(1, login="owner", at=AFTER)])
+        state = json.loads((self.root / "github.json").read_text())
+        state["registry"] = registry_toml("2027-01-15T12:00:00Z")
+        (self.root / "github.json").write_text(json.dumps(state))
+        done = self.run_command()
+        self.assertEqual(json.loads(done.stdout)["pull_requests"][0]["reviews"], [later["html_url"]], done.stderr)
+
+    def test_a_failed_or_incomplete_lookup_prints_no_list(self):
+        pulls, comments = [pull(1)], [review(1, OPEN)]
+        root = f"repos/{REPO}"
+        broken = [(root + end, "fail") for end in ("/git/ref", "/contents/", "/pulls?", "/issues?", "/issues/comments")]
+        broken += [(root + end, answer) for end in ("/pulls?", "/issues?", "/issues/comments")
+                   for answer in ("[[", '{"message":"x"}', '[{"number":1}]', "[[{}]]")]
+        for fault in broken:
+            with self.subTest(fault=fault):
+                self.github(pulls, comments, [issue(9)], broken=fault)
+                done = self.run_command()
+                self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+                self.assertIn("pipeline-followups: ", done.stderr)
+        for fault in ((root + "/pulls/1", "fail"), (root + "/issues/1/comments", "fail")):
+            with self.subTest(fault=fault):
+                self.github(pulls, comments, broken=fault)
+                done = self.run_command("1")
+                self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+        self.github([dict(pull(1), merge_commit_sha=None)], comments)
+        done = self.run_command()
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("no merge commit", done.stderr)
+
+    def test_it_loads_only_beside_the_guard(self):
+        self.github([])
+        alone, renamed = self.root / "pipeline-followups", self.root / "followups.x"
+        for copy in (alone, renamed):
+            shutil.copy(COMMAND, copy)
+        for script, message in ((alone, "merge-reviewed"), (renamed, "private directory")):
+            done = self.run_command(script=script)
+            self.assertEqual((done.returncode, done.stdout), (1, ""))
+            self.assertIn(message, done.stderr)
+
+
+class Documented(Fake):
+    def test_the_reviewer_block_extracts_from_origin_dev_and_runs(self):
+        steps = (HERE.parent / "pipeline/jobs/reviewer.md").read_text().split("## Follow-ups after every merge")[1]
+        block = re.search(r"```bash\n(.*?)```", steps, re.S)[1].replace("<owner/repo>", REPO)
+        self.assertIn('git show "${dev_sha}:ci/$name"', block)
+        repo, private = self.root / "repo", self.root / "private"
+        (repo / "ci").mkdir(parents=True)
+        private.mkdir()
+        for name in ("pipeline-followups", "merge-reviewed"):
+            shutil.copy(HERE / name, repo / "ci" / name)
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+
+        git("init", "-q")
+        git("add", "ci")
+        git("commit", "-q", "-m", "dev")
+        sha = git("rev-parse", "HEAD")
+        # The working tree's copies are never run.
+        for name in ("pipeline-followups", "merge-reviewed"):
+            (repo / "ci" / name).write_text("raise SystemExit('working tree copy')\n")
+        self.github([pull(1)], [review(1, OPEN)])
+        done = subprocess.run(["bash", "-c", block], cwd=repo, text=True, capture_output=True,
+                              env=dict(self.env(), dev_sha=sha, private_dir=str(private)))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([p["number"] for p in json.loads(done.stdout)["pull_requests"]], [1])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Installed with: git config core.hooksPath ci/hooks
+# Refuses pushes to main, dev and the pipeline's own refs. It runs no tests: the app
+# and its tests never run on the developer's Mac, GitHub Actions runs them on the
+# pushed commit (AGENTS.md).
+set -euo pipefail
+exec "$(git rev-parse --show-toplevel)/ci/guard-main"

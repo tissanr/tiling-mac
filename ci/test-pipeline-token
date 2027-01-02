@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""ci/pipeline-token, the registry's identity part and ci/pipeline-env, against
+keys generated here and a local fake of GitHub's App API."""
+
+import base64
+import json
+import os
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+TOKEN_SCRIPT = HERE / "pipeline-token"
+ENV_SCRIPT = HERE / "pipeline-env"
+token = runpy.run_path(str(TOKEN_SCRIPT))
+locks = runpy.run_path(str(HERE / "pipeline-lock"))
+guard = runpy.run_path(str(HERE / "merge-reviewed"))
+TokenError, RegistryError = token["TokenError"], locks["RegistryError"]
+GRANTED = {"contents": "write", "issues": "write", "pull_requests": "write", "metadata": "read"}
+SECRET = "ghs_SecretInstallationToken0123456789"
+BOT = "tiling-mac-pipeline[bot]"
+
+
+def registry(identity="owner", since=None, ids=None, owner="owner"):
+    ids = (0 if identity == "owner" else 7) if ids is None else ids
+    line = f'app_since = "{since}"\n' if since else ""
+    return (f'owner = "{owner}"\nidentity = "{identity}"\n{line}'
+            f'[app]\nid = {ids}\ninstallation = {ids}\nbot = "{BOT}"\n')
+
+
+def openssl(*args, data=None):
+    return subprocess.run(["openssl", *args], input=data, capture_output=True, check=True).stdout
+
+
+def keypair(directory, name="app"):
+    key, pub = Path(directory) / f"{name}.pem", Path(directory) / f"{name}.pub"
+    openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(key))
+    openssl("pkey", "-in", str(key), "-pubout", "-out", str(pub))
+    key.chmod(0o600)
+    return key, pub
+
+
+def unb64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def verify_jwt(jwt, pub):
+    """The signature against the public key, then the decoded header and claims."""
+    head, claims, signature = jwt.split(".")
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "sig").write_bytes(unb64(signature))
+        done = subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(pub), "-signature", str(Path(d) / "sig")],
+                              input=f"{head}.{claims}".encode(), capture_output=True)
+    if done.returncode:
+        return None
+    return json.loads(unb64(head)), json.loads(unb64(claims))
+
+
+class FakeGitHub(BaseHTTPRequestHandler):
+    """POST /app/installations/7/access_tokens with a JWT the public key verifies,
+    then GET /repos/owner/name/issues with the token it handed out."""
+
+    def reply(self, status, body):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_POST(self):
+        server = self.server
+        server.requests.append(("POST", self.path))
+        auth = self.headers.get("Authorization", "")
+        checked = verify_jwt(auth.removeprefix("Bearer "), server.pub) if auth.startswith("Bearer ") else None
+        now = time.time()
+        if (self.path != "/app/installations/7/access_tokens" or checked is None or checked[0]["alg"] != "RS256"
+                or checked[1]["iss"] != 7 or not checked[1]["iat"] <= now < checked[1]["exp"]):
+            self.reply(401, {"message": "A JSON web token could not be decoded"})
+            return
+        self.reply(201, {"token": SECRET, "expires_at": "2099-01-01T00:00:00Z", "permissions": server.permissions})
+
+    def do_GET(self):
+        self.server.requests.append(("GET", self.path))
+        ok = self.headers.get("Authorization") == "Bearer " + SECRET and self.path.startswith("/repos/owner/name/issues")
+        self.reply(self.server.issues if ok else 401, [] if ok else {"message": "Bad credentials"})
+
+    def log_message(self, *args):
+        pass
+
+
+def serve(test, pub):
+    server = HTTPServer(("127.0.0.1", 0), FakeGitHub)
+    server.pub, server.permissions, server.issues, server.requests = pub, dict(GRANTED), 200, []
+    thread = threading.Thread(target=server.serve_forever, args=(.02,))
+    thread.start()
+    test.addCleanup(server.server_close)
+    test.addCleanup(thread.join)
+    test.addCleanup(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}", server
+
+
+class Jwt(unittest.TestCase):
+    def test_header_claims_and_signature(self):
+        with tempfile.TemporaryDirectory() as d:
+            key, pub = keypair(d)
+            jwt = token["jwt"](42, key, 1_800_000_000.7)
+            self.assertEqual(verify_jwt(jwt, pub), ({"alg": "RS256", "typ": "JWT"},
+                                                    {"iat": 1_800_000_000 - 60, "exp": 1_800_000_000 + 9 * 60, "iss": 42}))
+            other, _ = keypair(d, "other")
+            self.assertIsNone(verify_jwt(token["jwt"](42, other, 1_800_000_000), pub))
+
+    def test_key_must_exist_and_be_private(self):
+        with tempfile.TemporaryDirectory() as d:
+            key, _ = keypair(d)
+            with patch.dict(os.environ, PIPELINE_KEY=str(Path(d) / "absent.pem")):
+                with self.assertRaisesRegex(TokenError, "no private key at .*absent.pem"):
+                    token["private_key"]()
+            key.chmod(0o644)
+            with patch.dict(os.environ, PIPELINE_KEY=str(key)), self.assertRaisesRegex(TokenError, "chmod 600"):
+                token["private_key"]()
+            key.write_text("not a key")
+            key.chmod(0o600)
+            with self.assertRaisesRegex(TokenError, "openssl could not sign"):
+                token["jwt"](42, key, 0)
+
+    def test_api_override_accepts_only_loopback(self):
+        for value, ok in (("", True), ("http://127.0.0.1:8080", True), ("http://localhost:1", True),
+                          ("http://[::1]:9", True), ("https://127.0.0.1:1", False), ("http://evil.example", False),
+                          ("http://127.0.0.1.evil.example:1", False), ("http://127.0.0.1:1/x", False),
+                          ("http://user@evil.example:1", False)):
+            with self.subTest(value=value), patch.dict(os.environ, PIPELINE_API=value):
+                if ok:
+                    self.assertTrue(token["api_base"]().startswith(("https://api.github.com", "http://")))
+                else:
+                    with self.assertRaisesRegex(TokenError, "tests only"):
+                        token["api_base"]()
+
+
+class Registry(unittest.TestCase):
+    CASES = [  # text, error (None: valid)
+        (registry(), None),
+        (registry("verify"), None),
+        (registry("app", "2027-01-15T12:00:00Z"), None),
+        (registry().replace('app_since', 'x') + "\n[models.claude]\nfrontier = 'opus'\n", None),  # later keys
+        (registry("app").replace("[app]", "app_since = 2027-01-15T12:00:00Z\n[app]"), None),  # TOML datetime
+        (registry("owner", "2027-01-15T12:00:00Z"), 'app_since is only allowed with identity = "app"'),
+        (registry("verify", "2027-01-15T12:00:00Z"), 'app_since is only allowed with identity = "app"'),
+        (registry("app"), 'app_since is required with identity = "app"'),
+        (registry("app", "2027-01-15T12:00:00"), "UTC time"),
+        (registry("app", "soon"), "UTC time"),
+        (registry("verify", ids=0), 'identity "verify" needs app.id'),
+        (registry("sometimes"), "identity must be one of"),
+        (registry(owner="a b"), "invalid owner"),
+        (registry().replace("id = 0", "id = true"), "app.id must be a int"),
+        (registry().replace("id = 0", "id = -1"), "invalid"),
+        (registry().replace('bot = "tiling-mac-pipeline[bot]"', 'bot = "tissanr"'), "invalid"),
+        (registry().replace('owner = "owner"\n', ""), "owner is missing"),
+        (registry().replace('identity = "owner"\n', ""), "identity is missing"),
+        (registry().split("[app]")[0], "app is missing"),
+        (registry().replace("id = 0\n", "", 1), "app.id is missing"),
+        (registry().replace("installation = 0\n", ""), "app.installation is missing"),
+        (registry().replace('bot = "tiling-mac-pipeline[bot]"\n', ""), "app.bot is missing"),
+        ("owner = ", "not valid TOML"),
+    ]
+
+    def test_parsing_and_refusals(self):
+        for text, error in self.CASES:
+            with self.subTest(text=text):
+                if error is None:
+                    reg = locks["parse_registry"](text)
+                    self.assertEqual(reg["bot"], BOT)
+                else:
+                    with self.assertRaisesRegex(RegistryError, error):
+                        locks["parse_registry"](text)
+        reg = locks["parse_registry"](registry("app", "2027-01-15T13:00:00+01:00"))
+        self.assertEqual(reg["app_since"], datetime(2027, 1, 15, 12, tzinfo=timezone.utc))
+
+    def test_merge_guard_parser_agrees(self):
+        # ci/merge-reviewed stays self-contained, so it has its own copy.
+        for text, error in self.CASES:
+            with self.subTest(text=text):
+                if error is None:
+                    ours, its = locks["parse_registry"](text), guard["registry"](text)
+                    self.assertEqual({k: ours[k] for k in its}, its)
+                else:
+                    with self.assertRaises(guard["Refused"]):
+                        guard["registry"](text)
+
+    def test_the_repository_registry(self):
+        reg = locks["parse_registry"]((HERE.parent / "pipeline/registry.toml").read_text())
+        self.assertEqual((reg["owner"], reg["identity"], reg["app_since"], reg["bot"]), ("tissanr", "owner", None, BOT))
+
+    def test_stage(self):
+        since = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
+        for text, at, writes in ((registry(), since, False), (registry("verify"), since, False),
+                                 (registry("app", "2027-01-15T12:00:00Z"), since.replace(minute=0, hour=11), False),
+                                 (registry("app", "2027-01-15T12:00:00Z"), since, True)):
+            with self.subTest(text=text, at=at):
+                self.assertEqual(locks["app_writes"](locks["parse_registry"](text), at), writes)
+
+
+class Verify(unittest.TestCase):
+    def test_permission_check(self):
+        token["check_permissions"](dict(GRANTED))
+        for change, message in ((dict(issues="read"), "issues: read, needs write"),
+                                (dict(contents=None), "contents: none, needs write"),
+                                (dict(administration="write"), "administration: write, not allowed")):
+            granted = {k: v for k, v in {**GRANTED, **change}.items() if v is not None}
+            with self.subTest(granted=granted), self.assertRaisesRegex(TokenError, message):
+                token["check_permissions"](granted)
+        with self.assertRaisesRegex(TokenError, "permissions are wrong"):
+            token["check_permissions"](None)
+
+
+class Cli(unittest.TestCase):
+    """The real command, with the registry on origin/dev of a scratch checkout."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.key, pub = keypair(self.root)
+        self.api, self.server = serve(self, pub)
+        self.repo = self.root / "checkout"
+        self.dev(registry("app", "2020-01-01T00:00:00Z"))
+
+    def dev(self, text):
+        """A checkout whose origin/dev holds `text` as the registry."""
+        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        if not self.repo.exists():
+            subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / "pipeline").mkdir(exist_ok=True)
+        (self.repo / "pipeline/registry.toml").write_text(text)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "registry"], check=True)
+        subprocess.run([*git, "update-ref", "refs/remotes/origin/dev", "HEAD"], check=True)
+        # The working tree differs from origin/dev: only origin/dev counts.
+        (self.repo / "pipeline/registry.toml").write_text(registry())
+
+    def run_token(self, *args, key=None, **env):
+        full = {k: v for k, v in os.environ.items() if not k.startswith(("PIPELINE_", "GH_"))}
+        full.update({"PIPELINE_KEY": str(key or self.key), "PIPELINE_API": self.api, "GH_REPO": "owner/name",
+                     **env})
+        return subprocess.run([str(TOKEN_SCRIPT), *args], cwd=self.repo, env=full, capture_output=True, text=True,
+                              timeout=30)
+
+    def assert_failed(self, done, message):
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual(done.stdout, "")
+        self.assertIn(message, done.stderr)
+        self.assertNotIn(SECRET, done.stderr)
+        self.assertNotIn("PRIVATE KEY", done.stderr)
+
+    def test_pipeline_token_cli(self):
+        done = self.run_token()
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, SECRET, ""))
+        done = self.run_token("--verify")
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, SECRET, ""))
+        self.assertIn(("GET", "/repos/owner/name/issues?per_page=1&state=all"), self.server.requests)
+        wrong, _ = keypair(self.root, "wrong")
+        self.assert_failed(self.run_token(key=wrong), "HTTP 401 (A JSON web token could not be decoded)")
+
+    def test_token_never_printed_on_error(self):
+        self.server.permissions = dict(GRANTED, issues="read")
+        self.assert_failed(self.run_token("--verify"), "issues: read, needs write")
+        self.server.permissions, self.server.issues = dict(GRANTED), 403
+        self.assert_failed(self.run_token("--verify"), "HTTP 403")
+        # the token was minted both times: what failed came after it
+        self.assertEqual(sum(method == "POST" for method, _ in self.server.requests), 2)
+
+    def test_clear_errors_before_any_request(self):
+        self.assert_failed(self.run_token(PIPELINE_KEY=str(self.root / "none.pem")), "no private key at")
+        self.assert_failed(self.run_token(PIPELINE_API="http://example.com"), "tests only")
+        self.assert_failed(self.run_token("--verify", GH_REPO="stranger/name"), "a repository of owner")
+        self.assert_failed(self.run_token("--registry", str(self.root / "none.toml")), "cannot read")
+        self.dev(registry("owner"))
+        self.assert_failed(self.run_token(), "not filled in")
+        self.dev(registry("app"))
+        self.assert_failed(self.run_token(), "app_since is required")
+        self.assertEqual(self.server.requests, [])
+        shutil.rmtree(self.repo / ".git")
+        self.assert_failed(self.run_token(), "cannot read pipeline/registry.toml from origin/dev")
+
+    def test_stage_reads_origin_dev_and_makes_no_request(self):
+        for text, stage in ((registry(), "owner"), (registry("verify"), "owner"),
+                            (registry("app", "2999-01-01T00:00:00Z"), "owner"),
+                            (registry("app", "2020-01-01T00:00:00Z"), "app")):
+            with self.subTest(text=text):
+                self.dev(text)
+                done = self.run_token("--stage")
+                self.assertEqual((done.returncode, done.stdout), (0, stage + "\n"), done.stderr)
+        self.assertEqual(self.server.requests, [])
+        done = subprocess.run([str(TOKEN_SCRIPT), "--stage", "--registry", "-"], input=registry("verify"),
+                              capture_output=True, text=True, cwd=self.root)
+        self.assertEqual(done.stdout, "owner\n", done.stderr)
+
+    def test_job_sources_the_extracted_copy(self):
+        """Start of every run, step 2, end to end: the three scripts are on origin/dev
+        but not in the stale working tree; the job extracts them into a private
+        directory outside the checkout and sources pipeline-env from there."""
+        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        (self.repo / "ci").mkdir()
+        for name in ("pipeline-env", "pipeline-token", "pipeline-lock"):
+            shutil.copy(HERE / name, self.repo / "ci" / name)
+        (self.repo / "pipeline/registry.toml").write_text(registry("app", "2020-01-01T00:00:00Z"))
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "scripts"], check=True)
+        subprocess.run([*git, "update-ref", "refs/remotes/origin/dev", "HEAD"], check=True)
+        subprocess.run([*git, "reset", "-q", "--hard", "HEAD~1"], check=True)
+        self.assertFalse((self.repo / "ci").exists())  # the checkout is behind origin/dev
+        (self.root / "bin").mkdir()
+        (self.root / "bin/gh").write_text(GH_STUB)
+        (self.root / "bin/gh").chmod(0o755)
+        log = self.root / "gh.log"
+        job = """set -e
+private_dir="$(mktemp -d)"
+for name in pipeline-env pipeline-token pipeline-lock; do
+  git show "origin/dev:ci/$name" > "$private_dir/$name"
+done
+PIPELINE_DIR="$private_dir"
+. "$PIPELINE_DIR/pipeline-env"
+gh issue list
+echo reached
+"""
+        full = {k: v for k, v in os.environ.items() if not k.startswith(("PIPELINE_", "GH_"))}
+        full.update(PIPELINE_KEY=str(self.key), PIPELINE_API=self.api, GH_LOG=str(log), TMPDIR=str(self.root),
+                    PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}")
+        for shell in ("sh", "bash"):
+            with self.subTest(shell=shell):
+                log.unlink(missing_ok=True)
+                done = subprocess.run([shell, "-c", job], cwd=self.repo, env=full, capture_output=True, text=True,
+                                      timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(log.read_text(), f"gh issue list GH_TOKEN={SECRET}\n")
+                # Without the key the extracted copy fails, and the job stops before gh.
+                log.unlink()
+                done = subprocess.run([shell, "-c", job], cwd=self.repo, capture_output=True, text=True, timeout=60,
+                                      env=dict(full, PIPELINE_KEY=str(self.root / "none.pem")))
+                self.assertNotEqual(done.returncode, 0)
+                self.assertFalse(log.exists())
+                self.assertNotIn("reached", done.stdout)
+                self.assertIn("no private key at", done.stderr)
+
+
+SNIPPET = """GH_TOKEN="$(python3 "$PIPELINE_DIR/pipeline-token")" || exit 1
+test -n "$GH_TOKEN" || exit 1
+export GH_TOKEN
+"""
+
+
+class Snippet(unittest.TestCase):
+    def test_one_copy_and_the_docs_show_it(self):
+        self.assertIn("\n".join("    " + line for line in SNIPPET.splitlines()), ENV_SCRIPT.read_text())
+        self.assertIn("```sh\n" + SNIPPET + "```", (HERE.parent / "docs/pipeline.md").read_text())
+        # Job files and launchers (pipeline/) and scripts never set the token another way:
+        # a job file may only quote the snippet itself.
+        pattern = re.compile(r"GH_TOKEN=[\"']?\$\(")
+        paths = [*(HERE.parent / "pipeline").rglob("*"), *HERE.iterdir()]
+        hits = [p.name for p in paths if p.is_file() and p.name != "pipeline-env" and not p.name.startswith("test-")
+                and pattern.search(p.read_text(errors="replace").replace(SNIPPET, ""))]
+        self.assertEqual(hits, [])
+
+    def test_env_never_runs_the_working_trees_copy(self):
+        # Every call to pipeline-token goes to the copy beside pipeline-env.
+        calls = re.findall(r"\$\(([^)]*pipeline-token[^)]*)\)", ENV_SCRIPT.read_text())
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertTrue(call.startswith('python3 "$PIPELINE_DIR/pipeline-token"'), call)
+        self.assertNotIn("ci/pipeline-token", ENV_SCRIPT.read_text().split("\nif ", 1)[1])
+
+
+GH_STUB = """#!/bin/sh
+echo "gh $* GH_TOKEN=${GH_TOKEN:-}" >> "$GH_LOG"
+"""
+# The private copy's pipeline-token, run with python3 as pipeline-env runs it.
+TOKEN_STUB = """import os, sys
+if sys.argv[1:] == ["--stage"]:
+    stage = os.environ.get("STUB_STAGE", "app")
+    if stage == "fail":
+        sys.exit(1)
+    print(stage)
+    sys.exit(0)
+mode = os.environ.get("STUB_MODE", "")
+if mode == "fail":
+    sys.exit("pipeline-token: no private key at ~/.config/tiling-mac-pipeline/app.pem")
+if mode != "empty":
+    sys.stdout.write("ghs_minted")
+"""
+# A stale or branch copy in the job's working tree: it must never be run.
+DECOY_STUB = """#!/bin/sh
+[ "$1" = --stage ] && { echo app; exit 0; }
+printf ghs_working_tree
+"""
+
+
+class JobStartup(unittest.TestCase):
+    """A job's first lines source the real pipeline-env from its private run
+    directory, not the working directory, under `set -e`."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = self.root = Path(tmp.name)
+        self.run_dir = root / "run"
+        self.run_dir.mkdir()
+        shutil.copy(ENV_SCRIPT, self.run_dir / "pipeline-env")
+        (self.run_dir / "pipeline-token").write_text(TOKEN_STUB)  # extracted copies are not executable
+        (root / "job/ci").mkdir(parents=True)
+        for path, text in ((root / "job/ci/pipeline-token", DECOY_STUB), (root / "job/ci/pipeline-env", DECOY_STUB),
+                           (root / "bin/gh", GH_STUB)):
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text)
+            path.chmod(0o755)
+        # The fake gh's own config holds the owner's stored login: a call that got
+        # through would have succeeded, as the owner.
+        (root / "gh-config").mkdir()
+        (root / "gh-config/hosts.yml").write_text("github.com:\n    user: tissanr\n    oauth_token: gho_owner\n")
+
+    def job(self, shell, start, **env):
+        log = self.root / "gh.log"
+        log.unlink(missing_ok=True)
+        full = {k: v for k, v in os.environ.items() if k != "GH_TOKEN" and not k.startswith("PIPELINE_")}
+        full.update(PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}", GH_LOG=str(log),
+                    GH_CONFIG_DIR=str(self.root / "gh-config"), **env)
+        done = subprocess.run([shell, "-c", f"set -e\n{start}\ngh issue list\necho reached"], cwd=self.root / "job",
+                              env=full, capture_output=True, text=True, timeout=30)
+        return done, log.read_text() if log.exists() else None
+
+    def source(self, shell, directory=None, **env):
+        directory = self.run_dir if directory is None else directory
+        return self.job(shell, f'PIPELINE_DIR="{directory}"\n. "$PIPELINE_DIR/pipeline-env"', **env)
+
+    def test_job_startup_without_token(self):
+        for shell in ("sh", "bash"):
+            for mode in ("fail", "empty"):
+                with self.subTest(shell=shell, mode=mode):
+                    done, calls = self.source(shell, STUB_MODE=mode)
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIsNone(calls)
+                    self.assertNotIn("reached", done.stdout)
+                    # The form the snippet replaces lets the job reach gh as the owner.
+                    done, calls = self.job(shell, f'export GH_TOKEN=$(python3 "{self.run_dir}/pipeline-token")',
+                                           STUB_MODE=mode)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(calls, "gh issue list GH_TOKEN=\n")
+            for stage in ("fail", "bogus"):
+                with self.subTest(shell=shell, stage=stage):
+                    done, calls = self.source(shell, STUB_STAGE=stage)
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIsNone(calls)
+            # No pipeline-token beside pipeline-env: the working tree's copy, which
+            # would have answered, is never used in its place.
+            with self.subTest(shell=shell, missing="pipeline-token"):
+                bare = self.root / "bare"
+                bare.mkdir(exist_ok=True)
+                shutil.copy(ENV_SCRIPT, bare / "pipeline-env")
+                done, calls = self.source(shell, bare)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIsNone(calls)
+                self.assertIn("no pipeline-token in PIPELINE_DIR", done.stderr)
+            with self.subTest(shell=shell, missing="PIPELINE_DIR"):
+                done, calls = self.job(shell, f'. "{self.run_dir}/pipeline-env"')
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIsNone(calls)
+                self.assertIn("PIPELINE_DIR (unset)", done.stderr)
+
+    def test_job_startup_with_token_or_before_app_since(self):
+        for shell in ("sh", "bash"):
+            with self.subTest(shell=shell):
+                done, calls = self.source(shell)
+                self.assertEqual((done.returncode, calls), (0, "gh issue list GH_TOKEN=ghs_minted\n"), done.stderr)
+                done, calls = self.source(shell, STUB_STAGE="owner", STUB_MODE="fail")
+                self.assertEqual((done.returncode, calls), (0, "gh issue list GH_TOKEN=\n"), done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

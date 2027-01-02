@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# ci/run and ci/test-scripts start nothing on a developer's machine, and every test in
+# ci/ is run by ci/test-scripts.
+set -euo pipefail
+src="$(cd "$(dirname "$0")" && pwd)"
+fail() { echo "test-run: $*" >&2; exit 1; }
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin" "$tmp/repo/ci"
+cp "$src/run" "$tmp/repo/ci/"
+for tool in swift make codesign sw_vers; do
+  printf '#!/bin/sh\necho "%s $*" >> "%s"\n[ "$FAIL" != "%s $1" ]\n' "$tool" "$tmp/log" "$tool" > "$tmp/bin/$tool"
+done
+printf '#!/bin/sh\necho test-scripts >> "%s"\n[ "$FAIL" != test-scripts ]\n' "$tmp/log" > "$tmp/repo/ci/test-scripts"
+chmod +x "$tmp/bin/"* "$tmp/repo/ci/test-scripts"
+run() { : > "$tmp/log"; env -u GITHUB_ACTIONS -u RUNNER_ENVIRONMENT PATH="$tmp/bin:$PATH" FAIL="${FAIL:-}" "$@" bash "$tmp/repo/ci/run" > "$tmp/out" 2>&1; }
+
+for where in "" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted "GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted"; do
+  status=0; run $where || status=$?
+  [ "$status" = 2 ] || fail "ran with '$where' (status $status)"
+  [ ! -s "$tmp/log" ] || fail "started something with '$where': $(cat "$tmp/log")"
+done
+hosted="GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted"
+run $hosted || fail "failed on a runner: $(cat "$tmp/out")"
+for wanted in "swift build" "swift test" "make app SIGN_IDENTITY=-" "codesign --verify --strict .build/TilingMac.app" test-scripts; do
+  grep -qx -e "$wanted" "$tmp/log" || fail "did not run: $wanted"
+done
+for broken in "swift build" "swift test" "make app" "codesign --verify" test-scripts; do
+  if FAIL="$broken" run $hosted; then fail "passed although '$broken' failed"; fi
+done
+
+for test in "$src"/test-*; do
+  name="ci/$(basename "$test")"
+  [ "$name" = ci/test-scripts ] || grep -qE "(^| )$name( |;|\$)" "$src/test-scripts" || fail "ci/test-scripts does not run $name"
+done
+grep -qE '^ +run: ci/run$' "$src/../.github/workflows/ci.yml" || fail ".github/workflows/ci.yml does not run ci/run"
+echo "ci/run: refused outside a GitHub-hosted runner; every failing step fails it; every test is wired in"

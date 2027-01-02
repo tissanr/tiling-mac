@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Tests for ci/pipeline-review-queue: unit tests of the selection rule, and
+test_reviewer_selection, which runs the real command against a fake `gh`."""
+
+import json
+import os
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+QUEUE = HERE / "pipeline-review-queue"
+locks = runpy.run_path(str(HERE / "pipeline-lock"))
+guard = runpy.run_path(str(HERE / "merge-reviewed"))
+select = runpy.run_path(str(QUEUE))["select"]
+CLAUDE, GPT, GROK = "Claude Opus 5.6 (agent:frontier), builder job", "GPT gpt-x, builder job", "Grok 4.7, Cursor session"
+
+
+def pr(number, implementer=None, *labels, created="2026-12-17T10:00:00Z", body=None, base="dev", state="open", fork=False):
+    line = f"Implemented-by: {implementer}\n" if implementer else ""
+    return {"number": number, "labels": [{"name": n} for n in labels or ["review:needed"]], "headRefOid": f"sha{number}",
+            "body": f"Closes #1\n{line}" if body is None else body, "createdAt": created, "base": base, "state": state,
+            "isCrossRepository": fork}
+
+
+class Selection(unittest.TestCase):
+    def numbers(self, prs, vendor):
+        queue, unassigned = select(prs, vendor, locks)
+        return [p["number"] for p in queue], [p["number"] for p in unassigned]
+
+    def test_who_reviews_whom(self):
+        for implementer, reviewer in ((GPT, "claude"), (GROK, "claude"), (CLAUDE, "gpt")):
+            for vendor in ("claude", "gpt"):
+                with self.subTest(implementer=implementer, vendor=vendor):
+                    self.assertEqual(self.numbers([pr(5, implementer)], vendor), ([5] if vendor == reviewer else [], []))
+
+    def test_missing_or_unusable_line_goes_to_neither_and_is_reported(self):
+        for body, reason in (("Closes #1", "0 `Implemented-by:` lines"), (None, "0 `Implemented-by:` lines"),
+                             (f"Implemented-by: {GPT}\nImplemented-by: {CLAUDE}", "2 `Implemented-by:` lines"),
+                             ("Implemented-by: Codex", "no known vendor: Codex"), ("Implemented-by: GPTx", "no known vendor")):
+            for vendor in ("claude", "gpt"):
+                with self.subTest(body=body, vendor=vendor):
+                    queue, unassigned = select([dict(pr(5), body=body)], vendor, locks)
+                    self.assertEqual((queue, [u["number"] for u in unassigned]), ([], [5]))
+                    self.assertIn(reason, unassigned[0]["reason"])
+
+    def test_only_review_needed_oldest_first(self):
+        prs = [pr(9, CLAUDE, created="2026-12-17T08:00:00Z"), pr(4, CLAUDE), pr(3, CLAUDE), pr(5, CLAUDE, "review:changes"),
+               pr(6, CLAUDE, "review:owner"), pr(7, CLAUDE, "review:needed", "review:owner"), pr(8, None, "review:changes")]
+        self.assertEqual(self.numbers(prs, "gpt"), ([9, 3, 4], []))
+
+    def test_urgent_first_and_only_with_review_needed(self):
+        urgent = ("review:needed", "urgent")
+        prs = [pr(3, CLAUDE, created="2026-12-17T08:00:00Z"), pr(9, CLAUDE, *urgent, created="2026-12-19T08:00:00Z"),
+               pr(7, CLAUDE, *urgent, created="2026-12-18T08:00:00Z"), pr(6, CLAUDE, "urgent", "review:changes"),
+               pr(5, CLAUDE, "urgent"), pr(4, GPT, *urgent), pr(8, None, *urgent)]
+        self.assertEqual(self.numbers(prs, "gpt"), ([7, 9, 3], [8]))
+
+    def test_a_fork_goes_to_neither_and_is_reported(self):
+        for vendor in ("claude", "gpt"):
+            queue, unassigned = select([pr(5, CLAUDE, "urgent", "review:needed", fork=True)], vendor, locks)
+            self.assertEqual((queue, unassigned), ([], [{"number": 5, "reason": "it comes from a fork"}]))
+
+    def test_the_merge_guard_reads_the_line_alike(self):
+        for body in (f"Implemented-by: {CLAUDE}", f"x\r\nImplemented-by:  {GPT}\r\n", f"Implemented-by: {GROK}", "", "Implemented-by: Codex",
+                     f"**Implemented-by:** {GPT}", f"Implemented-by: {GPT}\nImplemented-by: {GPT}", "Implemented-by: Grokking 1"):
+            with self.subTest(body=body):
+                try:
+                    ours = locks["implementer"](body)[0]
+                except ValueError:
+                    ours = None
+                try:
+                    its = guard["vendor"](guard["one_line"](body, "Implemented-by:"))
+                except guard["Refused"]:
+                    its = None
+                self.assertEqual(ours, its)
+        # Nobody reviews for their own vendor, and only the guard's reviewers review.
+        self.assertTrue(all(name.lower() != by for name, by in locks["REVIEWER_OF"].items()))
+        self.assertEqual(set(locks["REVIEWER_OF"].values()), {name.lower() for name in guard["REVIEWERS"]})
+
+
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if os.environ.get("FAKE_GH_FAIL"):
+    sys.exit("HTTP 502")
+if args[:2] != ["pr", "list"] or os.environ.get("GH_REPO") != "owner/name":
+    sys.exit("unexpected gh call: " + " ".join(args))
+options = dict(zip(args[2::2], args[3::2]))
+if set(options) - {"--state", "--base", "--limit", "--json"}:
+    sys.exit("unexpected option")
+prs = [p for p in json.load(open(os.environ["FAKE_GH_PRS"]))
+       if p["state"] == options.get("--state", "open") and options.get("--base", p["base"]) == p["base"]]
+fields = options["--json"].split(",")
+print(json.dumps([{k: p[k] for k in fields} for p in prs][:int(options.get("--limit", 30))]))
+'''
+
+
+class Command(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "bin").mkdir()
+        (self.root / "bin/gh").write_text(FAKE_GH)
+        (self.root / "bin/gh").chmod(0o755)
+
+    def run_queue(self, *args, script=QUEUE, **env):
+        return subprocess.run([sys.executable, str(script), "--repo", "owner/name", *args], text=True, capture_output=True,
+                              env=dict(os.environ, PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                                       FAKE_GH_PRS=str(self.root / "prs.json"), **env))
+
+    def test_reviewer_selection(self):
+        # As GitHub lists them: newest first, and more than gh's default page of 30.
+        prs = [pr(90 - n, CLAUDE, "review:changes", created="2026-12-20T10:00:00Z") for n in range(30)]
+        prs += [pr(25, GPT, created="2026-12-19T10:00:00Z"), pr(24, CLAUDE, created="2026-12-18T10:00:00Z"),
+                pr(23, None, created="2026-12-17T10:00:00Z"), pr(22, GROK, created="2026-12-16T10:00:00Z"),
+                pr(21, GPT, created="2026-12-15T10:00:00Z"), pr(20, CLAUDE, created="2026-12-14T10:00:00Z"),
+                pr(19, CLAUDE, base="main"), pr(18, GPT, state="merged")]
+        (self.root / "prs.json").write_text(json.dumps(prs))
+        missing = [{"number": 23, "reason": "0 `Implemented-by:` lines, not one"}]
+        for args, expected in ((("claude",), [(21, GPT), (22, GROK), (25, GPT)]), (("gpt",), [(20, CLAUDE), (24, CLAUDE)])):
+            with self.subTest(args=args):
+                done = self.run_queue("--vendor", *args)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                queue = [{"number": n, "head": f"sha{n}", "implemented_by": line} for n, line in expected]
+                self.assertEqual(json.loads(done.stdout), {"vendor": args[0], "queue": queue, "unassigned": missing})
+
+    def test_an_urgent_pull_request_comes_first(self):
+        prs = [pr(22, GPT, "urgent", "review:needed", created="2026-12-19T10:00:00Z"),
+               pr(21, GPT, created="2026-12-18T10:00:00Z"), pr(20, GPT, created="2026-12-17T10:00:00Z")]
+        (self.root / "prs.json").write_text(json.dumps(prs))
+        done = self.run_queue("--vendor", "claude")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([p["number"] for p in json.loads(done.stdout)["queue"]], [22, 20, 21])
+
+    def test_failures_print_no_queue(self):
+        (self.root / "prs.json").write_text("[]")
+        alone, renamed = self.root / "pipeline-review-queue", self.root / "queue.x"
+        for copy in (alone, renamed):
+            shutil.copy(QUEUE, copy)
+        for script, env, message in ((QUEUE, {"FAKE_GH_FAIL": "1"}, "HTTP 502"), (alone, {}, "pipeline-lock"),
+                                     (renamed, {}, "private directory")):
+            with self.subTest(script=script.name):
+                done = self.run_queue("--vendor", "gpt", script=script, **env)
+                self.assertEqual((done.returncode, done.stdout), (1, ""))
+                self.assertIn(message, done.stderr)
+        self.assertEqual(self.run_queue("--vendor", "grok").returncode, 2)
+        self.assertEqual(self.run_queue("--vendor", "gpt", "--own").returncode, 2)  # nobody reviews for their own vendor
+
+
+if __name__ == "__main__":
+    unittest.main()

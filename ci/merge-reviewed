@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""Merge only after a recorded pass for the current PR head/base.
+
+This is a local policy gate, not GitHub branch protection. Review metadata is an
+attestation by the pipeline's identity (the owner's login, or the App's bot login
+from app_since on), not cryptographic proof of model use. A review by the
+implementer's own vendor never counts. A pull request that changes a process file
+(PROCESS_PATHS) is refused: only the owner merges it.
+
+CI is GitHub Actions, so its result is read from GitHub, not only from the record:
+every check in REQUIRED_CHECKS must have succeeded on exactly the reviewed head, and
+that head must contain the current dev, so that what was tested and reviewed is what
+the merge produces. A missing, pending, skipped or cancelled check is not green.
+
+The record names every CI run of the review. A first run may have failed only outside
+the change, each failure with an issue and evidence (OUTSIDE; docs/review.md, CI
+failures outside the change). The guard checks that the issues are there and that
+`untouched` fits the changed files, not that an issue describes the same failure.
+
+It merges under the GitHub lease `merge`, held from its last read of dev until
+GitHub answers the merge, through the `pipeline-lock` beside it. Exit 1 refused,
+3 the lease was lost, 4 another run holds it; nothing was merged on 3 and 4.
+
+With --rounds it changes nothing and prints how many reviews asked for changes
+since the latest owner decision (docs/pipeline.md, Reviewer step 5), without those
+whose only failures are outside the change.
+"""
+import argparse
+import base64
+import json
+import os
+import re
+import runpy
+import subprocess
+import sys
+import tomllib
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+# The process files, which only the owner merges (docs/pipeline.md refers here).
+# A trailing slash covers the whole directory. The guard is one of them.
+# So is what decides whether a check is green: the workflows and ci/run.
+PROCESS_PATHS = ('docs/pipeline.md', 'docs/review.md', 'docs/pipeline-verdict.schema.json', 'AGENTS.md',
+                 'ci/hooks/', 'pipeline/', 'ci/merge-reviewed', 'ci/pipeline-checks', '.github/', 'ci/run',
+                 'ci/test-scripts')
+
+# The check runs a head needs, by the name of their job in .github/workflows/ci.yml,
+# and the app that must have reported them.
+REQUIRED_CHECKS = ('ci',)
+CHECKS_APP = 'github-actions'
+
+# Why a CI failure is outside the change (docs/review.md, CI failures outside the change).
+OUTSIDE = ('untouched', 'recorded', 'host')
+
+# What the app and its Swift tests are built from and run by: `untouched` holds only
+# for a pull request that changes none of it.
+UNTOUCHED_PATHS = ('Sources/', 'Tests/', 'Resources/', 'Package.swift', 'Package.resolved', 'Makefile',
+                   'AppInfo.plist', 'ci/run', '.github/')
+
+# The vendors with a reviewer job. Grok implements only (docs/pipeline.md, Who implements, who reviews).
+REVIEWERS = ('GPT', 'Claude')
+
+# GitHub lists at most this many files of a pull request, so a list this long may be cut off.
+FILE_LIST_CAP = 3000
+
+# A write already in flight when app_since passes may still carry the owner's login.
+OWNER_MARGIN = timedelta(minutes=15)
+
+
+class Refused(ValueError):
+    """Evidence is absent, invalid or no longer applies."""
+    status = 1
+
+
+class Lost(Refused):
+    """The lease `merge` was lost before the merge."""
+    status = 3
+
+
+class Busy(Refused):
+    """Another run holds the lease `merge`."""
+    status = 4
+
+
+class Unanswered(Refused):
+    """GitHub gave no answer to the merge, so it may still land."""
+
+
+def require(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+def one_line(body, prefix):
+    lines = [line[len(prefix):].strip() for line in body.splitlines() if line.startswith(prefix)]
+    require(len(lines) == 1, 'expected exactly one ' + prefix + ' line')
+    return lines[0]
+
+
+def vendor(name):
+    match = re.match(r'(GPT|Claude|Grok)\b', name)
+    require(match, 'unknown vendor: ' + name)
+    return match.group(1)
+
+
+def sha(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{40}', value) is not None
+
+
+def utc(value):
+    """A timezone-aware UTC datetime from an ISO 8601 string or a TOML datetime."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            value = None
+    require(isinstance(value, datetime) and value.utcoffset() is not None, 'invalid UTC time: ' + str(value))
+    return value.astimezone(timezone.utc)
+
+
+def registry(text):
+    """The identity part of pipeline/registry.toml, as ci/pipeline-lock parses it.
+    Kept here so that judging the evidence needs no other file; ci/test-pipeline-token
+    checks that both parsers agree."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise Refused('registry is not valid TOML: ' + str(exc)) from exc
+    app = data.get('app')
+    require(type(data.get('owner')) is str and re.fullmatch(r'[A-Za-z0-9-]+', data['owner']), 'registry: owner')
+    require(data.get('identity') in ('owner', 'verify', 'app'), 'registry: identity')
+    require(type(app) is dict and all(type(app.get(k)) is int and app[k] >= 0 for k in ('id', 'installation'))
+            and type(app.get('bot')) is str and app['bot'].endswith('[bot]'), 'registry: [app]')
+    require(data['identity'] == 'owner' or (app['id'] and app['installation']), 'registry: [app] ids')
+    since = data.get('app_since')
+    require((since is None) == (data['identity'] != 'app'), 'registry: app_since goes with identity "app" only')
+    return dict(owner=data['owner'], identity=data['identity'], bot=app['bot'],
+                app_since=utc(since) if since is not None else None)
+
+
+def posted(comment):
+    return utc(comment.get('created_at'))
+
+
+def review_author(comment, owner, reg):
+    """Who must have posted a review: the bot from app_since on, the owner before
+    it and whenever there is no app_since."""
+    since = reg['app_since']
+    return reg['bot'] if since is not None and posted(comment) >= since else owner
+
+
+def owner_decision(comment, owner, reg):
+    """docs/pipeline.md, Owner decisions: by the owner's login, and either starting
+    `Owner decision:` or posted from app_since + 15 minutes on."""
+    if comment['user']['login'] != owner:
+        return False
+    if (comment.get('body') or '').startswith('Owner decision:'):
+        return True
+    return reg['app_since'] is not None and posted(comment) >= reg['app_since'] + OWNER_MARGIN
+
+
+def no_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, 'duplicate JSON key: ' + key)
+        result[key] = value
+    return result
+
+
+def outside(failure):
+    """Whether the record holds this CI failure to be outside the change."""
+    return failure['issue'] is not None and failure['why'] is not None
+
+
+def check_ci_runs(ci, runs):
+    """The CI runs of a record, in order: one, or a second after a first that failed
+    only outside the change."""
+    require(isinstance(runs, list) and len(runs) in (1, 2), 'ci_runs must list one or two CI runs')
+    for run in runs:
+        require(isinstance(run, dict) and set(run) == {'result', 'failures'}, 'invalid CI run fields')
+        require(run['result'] in ('pass', 'fail'), 'invalid CI run result')
+        require(isinstance(run['failures'], list), 'failures of a CI run must be a list')
+        for f in run['failures']:
+            require(isinstance(f, dict) and set(f) == {'test', 'error', 'issue', 'why'}, 'invalid CI failure fields')
+            require(all(isinstance(f[k], str) and f[k].strip() for k in ('test', 'error')),
+                    'a CI failure needs its test and its error')
+            require(f['issue'] is None or (type(f['issue']) is int and f['issue'] > 0), 'invalid issue of a CI failure')
+            require(f['why'] is None or f['why'] in OUTSIDE,
+                    'why of a CI failure must be null or one of ' + ', '.join(OUTSIDE))
+        require(run['result'] == 'pass' or run['failures'], 'a failed CI run must name at least one failure')
+        require(run['result'] == 'fail' or not run['failures'], 'a passed CI run cannot name a failure')
+    require(len(runs) == 1 or (runs[0]['result'] == 'fail' and all(map(outside, runs[0]['failures']))),
+            'a second CI run needs a failed first one whose every failure has an issue and a why')
+    require(runs[-1]['result'] == ci, 'ci must be the result of the last CI run')
+
+
+def checked_record(body):
+    """The Pipeline-review record of a review comment, with its findings and CI runs
+    checked. Records from before `ci_runs` are still read; validate() refuses them."""
+    record = json.loads(one_line(body, 'Pipeline-review:'), object_pairs_hook=no_duplicate_keys)
+    require(isinstance(record, dict) and set(record) - {'ci_runs'} == {'head', 'base', 'ci', 'summary', 'findings'},
+            'invalid Pipeline-review fields')
+    if 'ci_runs' in record:
+        check_ci_runs(record['ci'], record['ci_runs'])
+    require(isinstance(record['findings'], list), 'findings must be a list')
+    for f in record['findings']:
+        require(isinstance(f, dict) and set(f) == {'severity', 'file', 'line', 'problem', 'fix'}, 'invalid finding fields')
+        require(f['severity'] in ('blocking', 'non-blocking'), 'invalid finding severity')
+        require(all(isinstance(f[k], str) for k in ('file', 'problem', 'fix')), 'invalid finding text')
+        require(f['line'] is None or (type(f['line']) is int and f['line'] > 0), 'invalid finding line')
+    return record
+
+
+def rounds(comments, owner, reg):
+    """Reviews that asked for changes after the latest owner decision. A review
+    counts if the pipeline's identity posted it; it passed only with CI `pass`
+    and no blocking finding, so a malformed record counts as asking for changes. One
+    without a blocking finding whose every CI failure is outside the change doesn't count."""
+    decisions = [k for k, c in enumerate(comments) if owner_decision(c, owner, reg)]
+    count = 0
+    for c in comments[decisions[-1] + 1 if decisions else 0:]:
+        body = c.get('body') or ''
+        if not body.startswith('Review-by:') or c['user']['login'] != review_author(c, owner, reg):
+            continue
+        try:
+            record = checked_record(body)
+            failures = [f for run in record.get('ci_runs', ()) for f in run['failures']]
+            ci = record['ci'] == 'pass' or (failures and all(map(outside, failures)))
+            left_out = ci and all(f['severity'] != 'blocking' for f in record['findings'])
+        except (Refused, ValueError, TypeError):
+            left_out = False
+        count += not left_out
+    return count
+
+
+def check_state(runs, head):
+    """(state, reasons) of the required checks on a commit: `green`, `red` (one ended
+    without success) or `waiting` (one is missing or not finished). Only `success`
+    is green: GitHub's own rules let `skipped` and `neutral` pass, this doesn't."""
+    red, waiting = [], []
+    for name in REQUIRED_CHECKS:
+        found = [r for r in runs if r['name'] == name and (r.get('app') or {}).get('slug') == CHECKS_APP
+                 and r['head_sha'] == head]
+        if not found:
+            waiting.append(f'check `{name}` is missing')
+        for r in found:
+            if r['status'] != 'completed':
+                waiting.append(f'check `{name}` is {r["status"]}')
+            elif r['conclusion'] != 'success':
+                red.append(f'check `{name}` ended {r["conclusion"]}: {r.get("html_url")}')
+    return ('red' if red else 'waiting' if waiting else 'green'), red + waiting
+
+
+def validate(pr, comments, owner, base, comment_id, reg):
+    require(pr['state'] == 'open' and not pr['draft'], 'PR must be open, non-draft')
+    require(pr['base']['ref'] == 'dev', 'PR must target dev')
+    labels = [x['name'] for x in pr['labels'] if x['name'].startswith('review:')]
+    require(labels == ['review:needed'], 'PR must have exactly review:needed; owner-only PRs cannot be merged by this job')
+    implementer = vendor(one_line(pr['body'] or '', 'Implemented-by:'))
+    reviews = [c for c in comments if (c.get('body') or '').startswith('Review-by:')]
+    require(reviews, 'no recorded review; refusing merge')
+    latest = reviews[-1]
+    require(latest['id'] == comment_id, 'specified comment must be the latest review')
+    author = review_author(latest, owner, reg)
+    require(latest['user']['login'] == author,
+            'review must be posted by ' + ('the App ' + author if author != owner else 'the repository owner account')
+            + (' (app_since ' + reg['app_since'].isoformat() + ')' if reg['app_since'] else ''))
+    review_by = one_line(latest['body'], 'Review-by:')
+    reviewer = vendor(review_by)
+    require(reviewer in REVIEWERS, reviewer + ' only implements; the review must be by ' + ' or '.join(REVIEWERS))
+    require(reviewer != implementer, 'a review by the implementer\'s own vendor never counts')
+    record = checked_record(latest['body'])
+    require(sha(record['head']) and record['head'] == pr['head']['sha'], 'reviewed head does not match current PR head')
+    require(sha(record['base']) and record['base'] == base, 'tested base does not match current dev base; rerun merge-result CI')
+    require('ci_runs' in record, 'the record must list its CI runs in ci_runs')
+    require(record['ci'] == 'pass', 'merge-result CI must pass')
+    require(isinstance(record['summary'], str) and record['summary'].strip(), 'review summary is required')
+    for f in record['findings']:
+        require(f['severity'] != 'blocking', 'blocking finding prevents merge')
+    # The verdict is derived, never trusted from a model-supplied "pass" field.
+    return record
+
+
+def among(path, listed):
+    return any(path.startswith(p) if p.endswith('/') else path == p for p in listed)
+
+
+def touched(files, listed):
+    """The changed paths among the listed ones, on either side of a rename."""
+    paths = {p for f in files for p in (f['filename'], f.get('previous_filename')) if p is not None}
+    return sorted(p for p in paths if among(p, listed))
+
+
+def check_files(pr, files):
+    """Refuse an incomplete file list, and one that touches a process path on
+    either side of a rename."""
+    count = pr.get('changed_files')
+    require(type(count) is int and count == len(files) and count < FILE_LIST_CAP,
+            f'incomplete file list: {len(files)} files listed, changed_files is {count}'
+            f' (the API lists at most {FILE_LIST_CAP})')
+    process = touched(files, PROCESS_PATHS)
+    require(not process, 'PR changes process files, so the owner merges it: ' + ', '.join(process))
+
+
+def gh(*args):
+    result = subprocess.run(['gh', *args], text=True, capture_output=True)
+    require(result.returncode == 0, 'gh failed: ' + result.stderr.strip())
+    return result.stdout
+
+
+def api(endpoint, *args):
+    return json.loads(gh('api', endpoint, *args))
+
+
+def comments_for(repo, pr):
+    pages = api(f'repos/{repo}/issues/{pr}/comments', '--paginate', '--slurp')
+    return [comment for page in pages for comment in page]
+
+
+def files_of(repo, pr):
+    pages = api(f'repos/{repo}/pulls/{pr}/files?per_page=100', '--paginate', '--slurp')
+    return [f for page in pages for f in page]
+
+
+def check_outside(repo, record, reviewed_at, files):
+    """The evidence for the CI failures outside the change, as far as GitHub shows it.
+    `files` is the complete list that check_files() has accepted."""
+    failures = [f for run in record['ci_runs'] for f in run['failures']]
+    if any(f['why'] == 'untouched' for f in failures):
+        changed = touched(files, UNTOUCHED_PATHS)
+        require(not changed, 'a CI failure is recorded as untouched, but the PR changes ' + ', '.join(changed))
+    for number in sorted({f['issue'] for f in failures}):
+        try:
+            issue = api(f'repos/{repo}/issues/{number}')
+        except Refused as exc:
+            raise Refused(f'cannot read issue #{number} of a CI failure: {exc}') from exc
+        require('pull_request' not in issue, f'#{number} is a pull request, not the issue of a CI failure')
+        require(utc(issue.get('created_at')) < reviewed_at, f'issue #{number} is not older than the review')
+
+
+def check_runs_of(repo, head):
+    """The latest check runs of a commit; refuses an incomplete list."""
+    pages = api(f'repos/{repo}/commits/{head}/check-runs?filter=latest&per_page=100', '--paginate', '--slurp')
+    runs = [run for page in pages for run in page['check_runs']]
+    require(len(runs) == pages[0]['total_count'], 'incomplete list of check runs')
+    return runs
+
+
+def check_ci(repo, pr, base):
+    """The required checks are green on the head, the head is a branch of this
+    repository, and it contains the current dev."""
+    head = pr['head']['sha']
+    require((pr['head'].get('repo') or {}).get('full_name') == repo, 'PR must come from a branch of this repository')
+    compared = api(f'repos/{repo}/compare/{base}...{head}')
+    require(compared['merge_base_commit']['sha'] == base,
+            'the head does not contain the current dev; update the branch, wait for its checks and review it again')
+    state, reasons = check_state(check_runs_of(repo, head), head)
+    require(state == 'green', 'required checks are not green: ' + '; '.join(reasons))
+
+
+def registry_at(repo, ref):
+    """pipeline/registry.toml at the dev commit the guard checks against: the
+    trusted base, never the pull request's copy."""
+    content = api(f'repos/{repo}/contents/pipeline/registry.toml?ref={ref}')['content']
+    return registry(base64.b64decode(content).decode())
+
+
+def delete_head_branch(repo, head):
+    ref = head.get('ref')
+    if not ref or ref in ('dev', 'main') or (head.get('repo') or {}).get('full_name') != repo:
+        return
+    encoded = quote(ref, safe='')
+    live = api(f'repos/{repo}/git/ref/heads/{encoded}')
+    require(live['object']['sha'] == head['sha'], 'head branch advanced; leaving it intact')
+    gh('api', f'repos/{repo}/git/refs/heads/{encoded}', '--method', 'DELETE')
+
+
+def best_effort(description, action, *args):
+    try:
+        action(*args)
+    except (Refused, KeyError, TypeError, json.JSONDecodeError, OSError) as exc:
+        print('merge-reviewed: warning: ' + description + ': ' + str(exc), file=sys.stderr)
+
+
+@contextmanager
+def merge_lease(repo, wait):
+    """Hold the lease `merge` (docs/pipeline.md, GitHub leases). Without a working
+    pipeline-lock nothing is merged. A merge without an answer (`lease.unanswered`,
+    set by merge()) keeps the lease until it goes stale, however the block ends, so
+    that nobody else reads dev before the merge lands."""
+    here = Path(__file__).resolve()
+    # As in ci/janitor: never load a sibling of a lone copy in a shared temporary directory.
+    require(here.name == 'merge-reviewed',
+            'extract merge-reviewed, pipeline-lock and pipeline-token together in a private directory')
+    os.environ['GH_REPO'] = repo
+    locks = {}
+    try:
+        locks = runpy.run_path(str(here.with_name('pipeline-lock')))
+        # A fresh run id, as for the janitor's lease: a second guard of the same job is another holder.
+        lease = locks['Lease'](locks['Records'](), 'merge', locks['identity']('reviewer', uuid.uuid4().hex))
+        lease.wait(wait)
+    except Exception as exc:
+        if isinstance(exc, locks.get('Busy', ())):
+            raise Busy('another run holds the lease `merge`') from exc
+        raise Refused('cannot take the lease `merge`: ' + str(exc)) from exc
+
+    lease.unanswered = False
+    try:
+        yield lease
+    except locks['Lost'] as exc:
+        raise Lost('lost the lease `merge`: ' + str(exc)) from exc
+    finally:
+        if not lease.unanswered and not lease.lost:
+            try:
+                lease.release()
+            except locks['Lost'] as exc:
+                print('merge-reviewed: warning: lease `merge` not released: ' + str(exc), file=sys.stderr)
+
+
+def merge(endpoint, head, lease):
+    """GitHub's sha parameter atomically pins the PR head. The merge counts as
+    unanswered from before the request until GitHub has answered it."""
+    lease.unanswered = True
+    try:
+        result = api(endpoint + '/merge', '--method', 'PUT', '-f', 'merge_method=merge', '-f', 'sha=' + head)
+    except BaseException as exc:  # an interrupt too: the request may have arrived
+        if isinstance(exc, Refused) and re.search(r'\bHTTP 4\d\d\b', str(exc)):
+            lease.unanswered = False
+            raise
+        raise Unanswered('GitHub did not answer the merge, check whether it landed: '
+                         + (str(exc) or type(exc).__name__)) from exc
+    lease.unanswered = False
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('pr', type=int)
+    parser.add_argument('--repo', required=True, help='owner/repository')
+    parser.add_argument('--review-comment', type=int, help='ID of the review posted in this run')
+    what = parser.add_mutually_exclusive_group()
+    what.add_argument('--check', action='store_true', help='validate only; make no changes')
+    what.add_argument('--rounds', action='store_true',
+                      help='print the reviews that asked for changes since the latest owner decision; make no changes')
+    parser.add_argument('--wait', type=int, default=120, help='maximum seconds to wait for the lease `merge`')
+    args = parser.parse_args()
+    require(re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', args.repo), 'invalid repository')
+    require(args.pr > 0, 'PR ID must be positive')
+    require(0 <= args.wait <= 300, '--wait must be between 0 and 300')
+    owner = api(f'repos/{args.repo}')['owner']['login']
+    dev = f'repos/{args.repo}/git/ref/heads/dev'
+    if args.rounds:
+        print(rounds(comments_for(args.repo, args.pr), owner, registry_at(args.repo, api(dev)['object']['sha'])))
+        return
+    require(args.review_comment is not None and args.review_comment > 0, '--review-comment must be a positive ID')
+    endpoint = f'repos/{args.repo}/pulls/{args.pr}'
+
+    def evidence():
+        """Read and judge all evidence; the pull request and its review record."""
+        pr = api(endpoint)
+        base = api(dev)['object']['sha']
+        comments = comments_for(args.repo, args.pr)
+        record = validate(pr, comments, owner, base, args.review_comment, registry_at(args.repo, base))
+        files = files_of(args.repo, args.pr)
+        check_files(pr, files)
+        check_ci(args.repo, pr, base)
+        if any(run['failures'] for run in record['ci_runs']):
+            review = next(c for c in comments if c['id'] == args.review_comment)
+            check_outside(args.repo, record, posted(review), files)
+        return pr, record
+
+    pr, record = evidence()
+
+    def confirm():
+        """Re-read all evidence immediately before the write."""
+        current, confirmed = evidence()
+        require(confirmed == record and current['body'] == pr['body'], 'review or implementer changed during validation')
+        return current
+
+    if args.check:
+        confirm()
+        print('merge-reviewed: current review and CI attestations pass (check only)')
+        return
+    # Failures never fall back to raw gh pr merge. The merge pins only the PR head, so
+    # the lease keeps another guard from moving dev after confirm() has read it.
+    with merge_lease(args.repo, args.wait) as lease:
+        current = confirm()
+        lease.beat()
+        result = merge(endpoint, record['head'], lease)
+    require(result.get('merged') is True, 'GitHub refused merge: ' + str(result.get('message')))
+    print('merge-reviewed: merged reviewed head ' + record['head'])
+    best_effort('remove review:needed', gh, 'pr', 'edit', str(args.pr), '--repo', args.repo,
+                '--remove-label', 'review:needed')
+    best_effort('delete head branch', delete_head_branch, args.repo, current['head'])
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Refused, KeyError, TypeError, json.JSONDecodeError, OSError) as exc:
+        print('merge-reviewed: refused: ' + str(exc), file=sys.stderr)
+        sys.exit(getattr(exc, 'status', 1))

@@ -1,0 +1,31 @@
+# Sourced, never run, and never from the checkout's working tree: a job extracts
+# pipeline-env, pipeline-token and pipeline-lock side by side into its private
+# run directory from the fetched origin/dev, sets PIPELINE_DIR to that
+# directory and runs `. "$PIPELINE_DIR/pipeline-env"` from the repository
+# root, at its start, before each new item, and before each write while identity
+# is "app" and app_since is still ahead (docs/pipeline.md, Job identity). It
+# calls the pipeline-token beside it in PIPELINE_DIR, never ci/pipeline-token
+# of the working directory. From app_since on it sets GH_TOKEN to a fresh App
+# installation token; before that the job writes with the owner's `gh` login, and
+# GH_TOKEN is left as it is.
+#
+# This is the only copy of the token snippet. If PIPELINE_DIR holds no
+# pipeline-token, or the token cannot be minted or is empty, the job exits here,
+# before any GitHub call; it never falls back to the owner's login. `exit`, not
+# `return`: sourced, it ends the job's shell, which is the point. Never write
+# `export GH_TOKEN=$(...)`: its status is that of `export`, which hides a failed
+# command substitution even under `set -e`.
+if [ -z "${PIPELINE_DIR:-}" ] || [ ! -f "$PIPELINE_DIR/pipeline-token" ]; then
+  echo "pipeline-env: no pipeline-token in PIPELINE_DIR (${PIPELINE_DIR:-unset}): extract it beside pipeline-env" >&2
+  exit 1
+fi
+PIPELINE_STAGE="$(python3 "$PIPELINE_DIR/pipeline-token" --stage)" || exit 1
+case "$PIPELINE_STAGE" in
+  app)
+    GH_TOKEN="$(python3 "$PIPELINE_DIR/pipeline-token")" || exit 1
+    test -n "$GH_TOKEN" || exit 1
+    export GH_TOKEN
+    ;;
+  owner) ;;
+  *) exit 1 ;;
+esac

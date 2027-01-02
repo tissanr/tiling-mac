@@ -1,0 +1,1071 @@
+#!/usr/bin/env python3
+"""Unit validation and CLI regressions; fake only GitHub transport, never policy."""
+import base64
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import signal
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+ROOT = Path(__file__).resolve().parent
+GUARD = Path(os.environ.get('MERGE_REVIEWED', ROOT / 'merge-reviewed'))
+HEAD = '7b57b14b5592b460006c72d0b3e28875f0f3403c'
+BASE = 'a5b71e9d2c8208facf530711f7ea1cfe1d3ceb35'
+OTHER = 'f' * 40
+BOT = 'tiling-mac-pipeline[bot]'
+# Every path only the owner merges; a trailing slash means the whole directory.
+PROCESS_EXAMPLES = ('docs/pipeline.md', 'docs/review.md', 'docs/pipeline-verdict.schema.json', 'AGENTS.md',
+                    'ci/hooks/pre-push', 'pipeline/registry.toml', 'ci/merge-reviewed', 'ci/pipeline-checks',
+                    '.github/workflows/ci.yml', 'ci/run', 'ci/test-scripts')
+# Look like process paths but are not.
+ORDINARY_EXAMPLES = ('other/AGENTS.md', 'docs/pipeline.md.bak', 'docs/pipeline-notes.md',
+                     'ci/test-merge-reviewed', 'ci/hooks-old/x', 'other/pipeline/x.rs', 'pipeline.md')
+SINCE = '2027-01-15T12:00:00Z'
+
+
+def registry_toml(identity='owner', since=None):
+    ids = '0' if identity == 'owner' else '7'
+    line = f'app_since = "{since}"\n' if since else ''
+    return (f'owner = "owner"\nidentity = "{identity}"\n{line}'
+            f'[app]\nid = {ids}\ninstallation = {ids}\nbot = "{BOT}"\n')
+
+
+# A test of the app, which `untouched` may cover.
+APP_TEST = 'Tests/TilingLayoutTests/StackOrderTests.swift: testAWindowThatIsGoneLeavesTheOrder'
+# The CI runs of a record (docs/review.md, CI failures outside the change).
+PASSED = dict(result='pass', failures=[])
+
+
+def failed(*failures):
+    return dict(result='fail', failures=list(failures))
+
+
+def failure(issue=329, why='untouched', test=APP_TEST):
+    return dict(test=test, error='exit status: 1', issue=issue, why=why)
+
+
+CAUSED = failure(issue=None, why=None)  # by the change itself
+
+
+def fixture(implementer='GPT gpt-6.1-sol', reviewer='Claude Opus 5.5', job='review job'):
+    record = dict(head=HEAD, base=BASE, ci='pass', ci_runs=[PASSED], summary='Reviewed against the issue.',
+                  findings=[])
+    body = 'Review-by: ' + reviewer + ' (' + job + ')\nPipeline-review: ' + json.dumps(record)
+    return dict(pr=dict(state='open', draft=False, body='Implemented-by: ' + implementer + ' (agent:light)',
+                        head=dict(sha=HEAD, ref='issue-126/review-merge-guard', repo=dict(full_name='owner/repo')),
+                        base=dict(ref='dev'), labels=[dict(name='review:needed')], changed_files=1),
+                files=[dict(filename='other/x.rs', status='modified')],
+                comments=[dict(id=10, body=body, user=dict(login='owner'))], base=BASE,
+                owner='owner', calls=[], registry=registry_toml(), checks=[check_run()])
+
+
+def touching(*files):
+    """A valid, passed pull request that changes these files (names or API entries)."""
+    state = fixture()
+    state['files'] = [f if isinstance(f, dict) else dict(filename=f, status='modified') for f in files]
+    state['pr']['changed_files'] = len(files)
+    return state
+
+
+def check_run(**changes):
+    return dict(dict(name='ci', status='completed', conclusion='success', head_sha=HEAD,
+                     app=dict(slug='github-actions'), html_url='https://github.com/owner/repo/runs/1'), **changes)
+
+
+def review_record(head=HEAD, ci='pass', findings=(), ci_runs=None):
+    if ci_runs is None:
+        ci_runs = [PASSED if ci == 'pass' else failed(CAUSED)]
+    record = dict(head=head, base=BASE, ci=ci, ci_runs=ci_runs, summary='Reviewed.', findings=list(findings))
+    return 'Review-by: Claude Opus 5.5\nPipeline-review: ' + json.dumps(record)
+
+
+BLOCKING = dict(severity='blocking', file='x', line=1, problem='bad', fix='fix')
+NON_BLOCKING = dict(BLOCKING, severity='non-blocking')
+
+REVIEWED_AT = '2026-12-25T15:52:11Z'
+# The issues the fake GitHub knows; the review is posted at REVIEWED_AT.
+ISSUES = {'329': dict(number=329, state='open', created_at='2026-12-25T15:50:00Z'),
+          '272': dict(number=272, state='closed', created_at='2026-12-24T10:00:00Z'),
+          '313': dict(number=313, state='open', created_at='2026-12-24T10:00:00Z', pull_request=dict(url='x')),
+          '400': dict(number=400, state='open', created_at='2026-12-25T15:52:12Z'),
+          '401': dict(number=401, state='open', created_at=REVIEWED_AT)}
+
+
+# Every path whose change rules out `untouched`; a trailing slash means the whole directory.
+UNTOUCHED_EXAMPLES = ('Sources/TilingMac/main.swift', 'Tests/TilingLayoutTests/LayoutTests.swift',
+                      'Resources/AppIcon.icns', 'Package.swift', 'Package.resolved', 'Makefile', 'AppInfo.plist',
+                      'ci/run', '.github/workflows/ci.yml')
+
+
+def with_runs(*ci_runs, ci='pass', files=('ci/x',), findings=()):
+    """A pull request that changes `files`, whose review records these CI runs."""
+    state = touching(*files)
+    state['issues'] = ISSUES
+    state['comments'][0].update(created_at=REVIEWED_AT,
+                                body=review_record(ci=ci, ci_runs=list(ci_runs), findings=findings))
+    return state
+
+
+def documented_review():
+    """The example comment of docs/review.md, with commits for its placeholders."""
+    text = (ROOT.parent / 'docs/review.md').read_text()
+    blocks = [b for b in re.findall(r'```text\n(.*?)```', text, re.S) if 'Pipeline-review:' in b]
+    assert len(blocks) == 1, 'docs/review.md has one example record'
+    return (blocks[0].replace('"head":"<40 hex digits>"', f'"head":"{HEAD}"')
+            .replace('"base":"<40 hex digits>"', f'"base":"{BASE}"'))
+
+
+# Three reviews whose only blocking finding was a CI failure outside the change: (head, base,
+# CI runs, how many non-blocking findings).
+LEDGER = failure(314, test='Tests/admission_test.exs: a finished run\'s ledger')
+KERNEL = failure(317, test='Tests/probes_test.exs: probe kill-during-kernel')
+BUFFERS = failure(272, test='Tests/cli_test.exs: run buffers writes a valid trace')
+OUTSIDE_ROUNDS = (
+    ('4272bfb1db2058f401014c185cb4c6638ab072d3', '98753ff8111a065ea513005cc5909a68a54edab2', [failed(LEDGER)], 2),
+    ('2601151ca937c109388888beaba897b2e55ac63d', '98753ff8111a065ea513005cc5909a68a54edab2',
+     [failed(KERNEL, BUFFERS), failed(KERNEL)], 2),
+    ('92c66f7efa4fb8d25495f1bfecf6f4653fad5dfe', '6eb7acd5f6a3bc68ac9223335c3d46f4a5f9c650', [failed(failure(329))], 1))
+
+
+def outside_round(head, base, ci_runs, others, new=True):
+    record = dict(head=head, base=base, ci='fail', summary='Reviewed.', findings=[NON_BLOCKING] * others)
+    if new:
+        record['ci_runs'] = ci_runs
+    else:
+        record['findings'].insert(0, BLOCKING)
+    return 'Review-by: Claude Opus 5.6 (review job)\nPipeline-review: ' + json.dumps(record)
+
+
+FAKE_GH = '''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+p = Path(os.environ['FAKE_GITHUB'])
+s = json.loads(p.read_text())
+a = sys.argv[1:]
+def event(name):
+    s.setdefault('events', []).append(name)
+    p.write_text(json.dumps(s))
+if a[0] == 'api' and '{owner}' in a[1]:
+    # The merge lease, from ci/pipeline-lock: kept apart from the guard's own calls.
+    if s.get('fail_lease') or os.environ.get('GH_REPO') != 'owner/repo':
+        sys.exit('lease API failed')
+    path = a[1].removeprefix('repos/{owner}/{repo}/').removeprefix('git/')
+    body = json.load(sys.stdin) if '--input' in a else None
+    if path.startswith('contents/'):
+        import base64
+        print(json.dumps({'content': base64.b64encode(s['registry'].encode()).decode()}))
+    elif path == 'ref/heads/dev':
+        print(json.dumps({'object': {'sha': 'dev'}}))
+    elif path == 'commits/dev':
+        print(json.dumps({'tree': {'sha': 'tree'}}))
+    elif path == 'commits':
+        s['pending'] = json.loads(body['message'])
+        p.write_text(json.dumps(s))
+        print(json.dumps({'sha': 'next'}))
+    elif path.startswith('commits/'):
+        print(json.dumps({'message': json.dumps(s['lease'])}))
+    elif path.startswith('matching-refs/'):
+        ref = {'ref': 'refs/pipeline/locks/merge', 'object': {'sha': 'current'}}
+        print(json.dumps([[ref] if s.get('lease') else []]))
+    else:  # create or move the ref
+        state = s['pending']['state']
+        if s.get('steal') == ['taken', 'beat', 'released'][min(s.get('moves', 0), 2)]:
+            s['lease'] = dict(s['pending'], state='held', run='thief')
+            event('stolen')
+            sys.exit('HTTP 422')
+        s['moves'] = s.get('moves', 0) + 1
+        s['lease'] = s['pending']
+        event(state)
+        print(json.dumps({'object': {'sha': 'next'}}))
+    sys.exit(0)
+s['calls'].append(a)
+p.write_text(json.dumps(s))
+if s.get('fail_api'):
+    sys.exit(1)
+if a[:2] == ['pr', 'merge']:
+    print('merged without checking comments')
+elif a[:2] == ['pr', 'edit']:
+    if s.get('fail_label'):
+        sys.exit('label cleanup failed')
+elif a[0] == 'api':
+    endpoint = a[1]
+    if 'DELETE' in a:
+        if s.get('fail_branch'):
+            sys.exit('branch cleanup failed')
+    elif 'PUT' in a:
+        event('merge')
+        if s.get('fail_merge'):
+            sys.exit(s['fail_merge'])
+        if s.get('interrupt_merge'):
+            import signal, time
+            os.kill(os.getppid(), signal.SIGINT)
+            time.sleep(5)  # the interrupted guard kills this process first
+        print(json.dumps({'merged': s.get('merged', True), 'message': 'merge result'}))
+    elif endpoint.endswith('/comments'):
+        n = sum('/comments' in c[1] for c in s['calls'] if len(c)>1)
+        comments = s.get('changed_comments', s['comments']) if n > 1 else s['comments']
+        print(json.dumps([[], comments]))
+    elif '/check-runs' in endpoint:
+        n = sum('/check-runs' in c[1] for c in s['calls'] if len(c)>1)
+        runs = s.get('changed_checks', s['checks']) if n > 1 else s['checks']
+        size = 100 if 'per_page=100' in endpoint else 30
+        pages = [dict(total_count=s.get('checks_total', len(runs)), check_runs=runs[i:i + size])
+                 for i in range(0, len(runs), size)] or [dict(total_count=0, check_runs=[])]
+        print(json.dumps(pages if '--paginate' in a and '--slurp' in a else pages[0]))
+    elif '/compare/' in endpoint:
+        print(json.dumps({'merge_base_commit': {'sha': s.get('merge_base', endpoint.split('/compare/')[1].split('...')[0])}}))
+    elif '/contents/pipeline/registry.toml?ref=' in endpoint:
+        import base64
+        print(json.dumps({'content': base64.b64encode(s['registry'].encode()).decode()}))
+    elif '/issues/' in endpoint:
+        issue = s.get('issues', {}).get(endpoint.rsplit('/', 1)[1])
+        if issue is None:
+            sys.exit('gh: Not Found (HTTP 404)')
+        print(json.dumps(issue))
+    elif '/pulls/' in endpoint and '/files' in endpoint:
+        if s.get('fail_files'):
+            sys.exit('file listing failed')
+        n = sum('/files' in c[1] for c in s['calls'] if len(c)>1)
+        files = s.get('changed_listing', s['files']) if n > 1 else s['files']
+        size = 100 if 'per_page=100' in endpoint else 30
+        pages = [files[i:i + size] for i in range(0, len(files), size)] or [[]]
+        # Like gh: without --paginate only the first page arrives.
+        print(json.dumps(pages if '--paginate' in a and '--slurp' in a else pages[0]))
+    elif '/pulls/' in endpoint:
+        n = sum('/pulls/' in c[1] and '/files' not in c[1] and 'PUT' not in c for c in s['calls'] if len(c)>1)
+        pr = s['pr'].copy()
+        if n > 1 and s.get('changed_head'):
+            pr['head'] = dict(pr['head'], sha=s['changed_head'])
+        print(json.dumps(pr))
+    elif '/git/ref/heads/dev' in endpoint:
+        event('dev')
+        n = sum('/git/ref/heads/dev' in c[1] for c in s['calls'] if len(c)>1)
+        print(json.dumps({'object': {'sha': s.get('changed_base', s['base']) if n > 1 else s['base']}}))
+    elif '/git/ref/heads/' in endpoint:
+        if s.get('missing_branch'):
+            sys.exit('branch not found')
+        print(json.dumps({'object': {'sha': s.get('branch_sha', s['pr']['head']['sha'])}}))
+    else:
+        print(json.dumps({'owner': {'login': s['owner']}}))
+else:
+    sys.exit(2)
+'''
+
+
+class PolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader('merge_reviewed', str(ROOT / 'merge-reviewed'))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cls.policy = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.policy)
+
+    def validate(self, state):
+        reg = self.policy.registry(state['registry'])
+        return self.policy.validate(state['pr'], state['comments'], state['owner'], state['base'], 10, reg)
+
+    def app_state(self, login, at):
+        state = fixture()
+        state['registry'] = registry_toml('app', SINCE)
+        state['comments'][0].update(user=dict(login=login), created_at=at)
+        return state
+
+    def test_review_author_follows_app_since(self):
+        # From app_since on only the bot's review counts; before it, the owner's.
+        for login, at, ok in ((BOT, SINCE, True), (BOT, '2027-01-16T00:00:00Z', True),
+                              ('owner', '2027-01-15T12:00:01Z', False), ('owner', '2027-01-15T11:59:59Z', True),
+                              (BOT, '2027-01-15T11:59:59Z', False), ('stranger', '2027-01-16T00:00:00Z', False)):
+            with self.subTest(login=login, at=at):
+                state = self.app_state(login, at)
+                if ok:
+                    self.validate(state)
+                else:
+                    with self.assertRaisesRegex(self.policy.Refused, 'review must be posted by'):
+                        self.validate(state)
+
+    def test_owner_and_verify_keep_todays_rule(self):
+        for identity in ('owner', 'verify'):
+            for login, ok in (('owner', True), (BOT, False)):
+                with self.subTest(identity=identity, login=login):
+                    state = fixture()
+                    state['registry'] = registry_toml(identity)
+                    state['comments'][0]['user']['login'] = login
+                    if ok:
+                        self.validate(state)  # no comment time is needed without app_since
+                    else:
+                        with self.assertRaisesRegex(self.policy.Refused, 'repository owner account'):
+                            self.validate(state)
+
+    def test_registry_is_validated(self):
+        for text in ('', 'owner = "owner"', registry_toml('app'), registry_toml('owner', SINCE),
+                     registry_toml('verify', SINCE), registry_toml('owner').replace('"owner"\n[', '"owner"\nx\n['),
+                     registry_toml('verify').replace('id = 7', 'id = 0'), registry_toml('app', '2027-01-15T12:00:00')):
+            with self.subTest(text=text), self.assertRaises(self.policy.Refused):
+                self.policy.registry(text)
+        self.assertEqual(self.policy.registry(registry_toml('app', SINCE))['app_since'].isoformat(),
+                         '2027-01-15T12:00:00+00:00')
+
+    def test_owner_decision_on_both_sides_of_the_margin(self):
+        app = self.policy.registry(registry_toml('app', SINCE))
+        verify = self.policy.registry(registry_toml('verify'))
+        cases = [  # login, time, prefixed, under "app", under "verify"
+            ('owner', '2027-01-15T12:14:59Z', False, False, False),
+            ('owner', '2027-01-15T12:15:00Z', False, True, False),
+            ('owner', '2027-01-15T12:14:59Z', True, True, True),
+            ('owner', '2026-01-01T00:00:00Z', True, True, True),
+            ('owner', '2027-02-01T00:00:00Z', False, True, False),
+            (BOT, '2027-02-01T00:00:00Z', True, False, False),
+            ('stranger', '2027-02-01T00:00:00Z', True, False, False)]
+        for login, at, prefixed, under_app, under_verify in cases:
+            comment = dict(user=dict(login=login), created_at=at,
+                           body='Owner decision: one more round' if prefixed else 'Go on')
+            with self.subTest(login=login, at=at, prefixed=prefixed):
+                self.assertEqual(self.policy.owner_decision(comment, 'owner', app), under_app)
+                self.assertEqual(self.policy.owner_decision(comment, 'owner', verify), under_verify)
+
+    def test_rounds_since_the_latest_owner_decision(self):
+        app = self.policy.registry(registry_toml('app', SINCE))
+
+        def c(login, at, body):
+            return dict(user=dict(login=login), created_at=at, body=body)
+        changes, passed = review_record(findings=[BLOCKING]), review_record()
+        comments = [c('owner', '2027-01-15T10:00:00Z', changes),
+                    c('owner', '2027-01-15T11:00:00Z', 'Fixed-by: Claude Opus (automated, as the owner)'),
+                    c('owner', '2027-01-15T11:30:00Z', changes),
+                    c('owner', '2027-01-15T12:05:00Z', 'Fixed-by: a job write in flight at the switch'),
+                    c('owner', '2027-01-15T12:10:00Z', changes),  # the owner's login after app_since: no review
+                    c(BOT, '2027-01-15T13:00:00Z', review_record(ci='fail')),
+                    c(BOT, '2027-01-15T13:10:00Z', 'Review-by: Claude Opus\nPipeline-review: {broken'),
+                    c(BOT, '2027-01-15T13:30:00Z', passed)]
+        # Automated comments under the owner's login before the margin never reset the count.
+        self.assertEqual(self.policy.rounds(comments, 'owner', app), 4)
+        # A plain comment by the owner after app_since + 15 minutes is an owner decision.
+        later = comments + [c('owner', '2027-01-15T14:00:00Z', 'Give it another round'),
+                            c(BOT, '2027-01-15T15:00:00Z', changes)]
+        self.assertEqual(self.policy.rounds(later, 'owner', app), 1)
+        # Under "owner" only the prefix counts, as before.
+        owner = self.policy.registry(registry_toml())
+        plain = [dict(x, user=dict(login='owner')) for x in later]
+        self.assertEqual(self.policy.rounds(plain, 'owner', owner), 6)
+        plain.insert(5, c('owner', '2027-01-15T13:15:00Z', 'Owner decision: three more rounds'))
+        self.assertEqual(self.policy.rounds(plain, 'owner', owner), 3)
+
+    def test_rounds_leave_out_failures_outside_the_change(self):
+        reg = self.policy.registry(registry_toml())
+
+        def count(*bodies):
+            return self.policy.rounds([dict(user=dict(login='owner'), body=b) for b in bodies], 'owner', reg)
+
+        def runs(*ci_runs, findings=()):
+            return review_record(ci=ci_runs[-1]['result'], ci_runs=list(ci_runs), findings=findings)
+        outside = failed(failure(), failure(272, 'recorded'), failure(330, 'host'))
+        old = json.loads(runs(outside).split('Pipeline-review: ')[1])
+        del old['ci_runs']
+        for name, body, expected in (
+                ('one run', runs(outside), 0),
+                ('two runs', runs(outside, outside), 0),
+                ('with a non-blocking finding', runs(outside, findings=[NON_BLOCKING]), 0),
+                ('with a blocking finding', runs(outside, findings=[BLOCKING]), 1),
+                ('passed with a blocking finding', runs(outside, PASSED, findings=[BLOCKING]), 1),
+                ('no why', runs(failed(failure(), failure(why=None))), 1),
+                ('no issue', runs(failed(failure(issue=None))), 1),
+                ('no why in the second run', runs(outside, failed(CAUSED)), 1),
+                ('unknown why', runs(failed(failure(why='flaky'))), 1),
+                ('failed without a failure', runs(failed()), 1),
+                ('no runs', review_record(ci='fail', ci_runs=[]), 1),
+                ('another result than ci', review_record(ci='fail', ci_runs=[outside, PASSED]), 1),
+                ('old record', 'Review-by: Claude Opus\nPipeline-review: ' + json.dumps(old), 1)):
+            with self.subTest(name):
+                self.assertEqual(count(body), expected)
+        # Under a mix only the others count.
+        self.assertEqual(count(runs(outside), review_record(ci='fail'), runs(outside), review_record(), 'Fixed-by: x'), 1)
+
+    def test_the_example_record_of_the_review_document_fits_the_parser(self):
+        body = documented_review()
+        record = self.policy.checked_record(body)
+        # It shows the failure outside the change, so that the test covers every field of one.
+        self.assertEqual([r['result'] for r in record['ci_runs']], ['fail', 'pass'])
+        state = fixture()
+        state['comments'][0]['body'] = body
+        self.assertEqual(self.validate(state), record)
+        text = (ROOT.parent / 'docs/review.md').read_text()
+        table = text.split('| `why` | Holds if |\n')[1].split('\n\n')[0]
+        rows = dict(re.findall(r'^\| `(\w+)` \| (.*) \|$', table, re.M))
+        self.assertEqual(set(rows), set(self.policy.OUTSIDE))
+        paths = re.findall('`([^`]+)`', rows['untouched'].split('changes none of')[1])
+        self.assertEqual(sorted(paths), sorted(self.policy.UNTOUCHED_PATHS))
+        # The example names a test of this repository, one that `untouched` covers.
+        test = record['ci_runs'][0]['failures'][0]['test']
+        file, name = test.split(': ', 1)
+        self.assertTrue(file.startswith('Tests/'), test)
+        self.assertIn(f'func {name}(', (ROOT.parent / file).read_text())
+
+    def test_malformed_ci_runs_are_refused(self):
+        one = failed(failure())
+        for ci, ci_runs, message in (
+                ('pass', None, 'one or two'), ('pass', PASSED, 'one or two'),
+                ('fail', [PASSED], 'last CI run'), ('fail', [failed()], 'at least one failure'),
+                ('pass', [one, dict(PASSED, failures=[failure()])], 'passed CI run'),
+                ('pass', [PASSED, PASSED], 'second CI run'), ('fail', [PASSED, one], 'second CI run'),
+                ('pass', [failed(CAUSED), PASSED], 'second CI run'),
+                ('pass', [failed(failure(why=None)), PASSED], 'second CI run'),
+                ('pass', [failed(failure(why=['untouched'])), PASSED], 'why'),
+                ('pass', [failed(failure(issue=0)), PASSED], 'issue'),
+                ('pass', [failed(failure(issue=True)), PASSED], 'issue'),
+                ('pass', [failed(failure(issue='329')), PASSED], 'issue'),
+                ('pass', [failed(failure(test=' ')), PASSED], 'its test'),
+                ('pass', [failed(dict(failure(), error='')), PASSED], 'its error'),
+                ('pass', [failed(dict(failure(), note='x')), PASSED], 'CI failure fields'),
+                ('pass', [failed('x'), PASSED], 'CI failure fields'),
+                ('pass', [dict(PASSED, seed=1)], 'CI run fields'), ('pass', ['pass'], 'CI run fields'),
+                ('pass', [dict(result='skipped', failures=[])], 'CI run result'),
+                ('pass', [dict(result='pass', failures=None)], 'must be a list'),
+                ('fail', [one], 'merge-result CI must pass'), ('fail', [failed(CAUSED)], 'merge-result CI must pass')):
+            state = fixture()
+            record = json.loads(state['comments'][0]['body'].split('Pipeline-review: ')[1])
+            record.update(ci=ci, ci_runs=ci_runs)
+            state['comments'][0]['body'] = 'Review-by: Claude Opus\nPipeline-review: ' + json.dumps(record)
+            with self.subTest(ci=ci, ci_runs=ci_runs), self.assertRaisesRegex(self.policy.Refused, message):
+                self.validate(state)
+
+    def test_untouched_covers_every_listed_path_on_both_sides_of_a_rename(self):
+        record = dict(ci_runs=[failed(failure(272, 'recorded'), failure()), PASSED])
+        for path in UNTOUCHED_EXAMPLES:
+            for entry in (dict(filename=path), dict(filename='ci/new', previous_filename=path, status='renamed'),
+                          dict(filename=path, previous_filename='ci/old', status='renamed')):
+                with self.subTest(entry=entry), self.assertRaisesRegex(self.policy.Refused, re.escape(path)):
+                    self.policy.check_outside('owner/repo', record, None, [dict(filename='ci/x'), entry])
+
+    def test_process_paths(self):
+        for path in PROCESS_EXAMPLES:
+            for entry in (dict(filename=path),
+                          dict(filename='other/new', previous_filename=path, status='renamed'),
+                          dict(filename=path, previous_filename='other/old', status='renamed')):
+                with self.subTest(entry=entry), self.assertRaisesRegex(self.policy.Refused, re.escape(path)):
+                    self.policy.check_files(dict(changed_files=1), [entry])
+        self.policy.check_files(dict(changed_files=len(ORDINARY_EXAMPLES)),
+                                [dict(filename=path) for path in ORDINARY_EXAMPLES])
+
+    def test_incomplete_file_listing_is_refused(self):
+        one = [dict(filename='other/x.rs')]
+        for count, files in ((2, one), (0, one), (None, one), ('1', one), (3000, one * 3000), (3001, one * 3000)):
+            with self.subTest(count=count), self.assertRaisesRegex(self.policy.Refused, 'file list'):
+                self.policy.check_files(dict(changed_files=count), files)
+        self.policy.check_files(dict(changed_files=2999), one * 2999)
+
+    def test_nonblocking_finding_allows_pass(self):
+        state = fixture()
+        record = json.loads(state['comments'][0]['body'].split('Pipeline-review: ')[1])
+        record['findings'] = [dict(severity='non-blocking', file='docs/x', line=None, problem='wording', fix='clarify')]
+        state['comments'][0]['body'] = 'Review-by: Claude Opus\nPipeline-review: ' + json.dumps(record)
+        self.assertEqual(self.validate(state), record)
+
+    def test_schema_finding_line_matches_gate(self):
+        schema = json.loads((ROOT.parent / 'docs/pipeline-verdict.schema.json').read_text())
+        rule = schema['properties']['findings']['items']['properties']['line']
+        self.assertEqual(set(rule['type']), {'integer', 'null'})
+        self.assertEqual(rule.get('minimum'), 1)
+        for line in (None, 1, 42, 0, -1, True, '1'):
+            with self.subTest(line=line):
+                allowed = line is None or (type(line) is int and line >= rule['minimum'])
+                state = fixture()
+                record = json.loads(state['comments'][0]['body'].split('Pipeline-review: ')[1])
+                record['findings'] = [dict(severity='non-blocking', file='x', line=line, problem='x', fix='x')]
+                state['comments'][0]['body'] = 'Review-by: Claude Opus\nPipeline-review: ' + json.dumps(record)
+                if allowed:
+                    self.validate(state)
+                else:
+                    with self.assertRaisesRegex(self.policy.Refused, 'invalid finding line'):
+                        self.validate(state)
+
+    def test_malformed_records_are_not_passes(self):
+        state = fixture()
+        valid = json.loads(state['comments'][0]['body'].split('Pipeline-review: ')[1])
+        bad = [None, [], {}, dict(valid, verdict='pass'), dict(valid, findings=None),
+               dict(valid, findings=[{}]), dict(valid, summary=''), dict(valid, head='7b57b14'),
+               dict(valid, findings=[dict(severity='warning', file='x', line=None, problem='x', fix='x')]),
+               dict(valid, findings=[dict(severity='non-blocking', file='x', line=True, problem='x', fix='x')])]
+        for record in bad:
+            with self.subTest(record=record):
+                state['comments'][0]['body'] = 'Review-by: Claude Opus\nPipeline-review: ' + json.dumps(record)
+                with self.assertRaises((self.policy.Refused, TypeError)):
+                    self.validate(state)
+
+    def test_duplicate_fields_and_ambiguous_implementer_refused(self):
+        state = fixture()
+        state['comments'][0]['body'] += '\nPipeline-review: {}'
+        with self.assertRaisesRegex(self.policy.Refused, 'exactly one'):
+            self.validate(state)
+        state = fixture()
+        state['pr']['body'] += '\nImplemented-by: Claude Opus'
+        with self.assertRaisesRegex(self.policy.Refused, 'exactly one'):
+            self.validate(state)
+        state = fixture()
+        state['comments'][0]['body'] = state['comments'][0]['body'].replace('"ci": "pass"', '"ci": "fail", "ci": "pass"')
+        with self.assertRaisesRegex(self.policy.Refused, 'duplicate JSON key'):
+            self.validate(state)
+
+
+# private_copy and shortened: the guard takes the lease `merge` itself.
+lease_tests = runpy.run_path(str(ROOT / 'test-pipeline-lock'))
+
+
+class CliTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """The guard and what it loads from beside itself, takes not pausing."""
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        lease_tests['private_copy'](directory.name, 'pipeline-token')
+        cls.guard = Path(directory.name) / 'merge-reviewed'
+        shutil.copy(GUARD, cls.guard)
+
+    def run_guard(self, state, check=False, extra=(), guard=None):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            (p / 'github.json').write_text(json.dumps(state))
+            (p / 'gh').write_text(FAKE_GH)
+            (p / 'gh').chmod(0o755)
+            env = dict(os.environ, PATH=d + os.pathsep + os.environ['PATH'], FAKE_GITHUB=str(p / 'github.json'))
+            cmd = [str(guard or self.guard), '--repo', 'owner/repo', '--review-comment', '10', '123']
+            if check:
+                cmd.append('--check')
+            cmd += extra
+            result = subprocess.run(cmd, text=True, capture_output=True, env=env)
+            self.after = json.loads((p / 'github.json').read_text())
+            return result, self.after['calls']
+
+    def assert_refused(self, state, message):
+        result, calls = self.run_guard(state)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(message, result.stderr)
+        self.assertFalse(any('PUT' in c or 'DELETE' in c or c[:2] in (['pr', 'merge'], ['pr', 'edit'])
+                             for c in calls), calls)
+
+    def assert_refused_both_modes(self, state, *messages):
+        for check in (False, True):
+            with self.subTest(check=check):
+                result, calls = self.run_guard(state, check=check)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn('merge-reviewed: refused:', result.stderr)
+                for message in messages:
+                    self.assertIn(message, result.stderr)
+                self.assertFalse(any('PUT' in c or 'DELETE' in c or c[:2] in (['pr', 'merge'], ['pr', 'edit'])
+                                     for c in calls), calls)
+
+    def test_process_files_are_left_to_the_owner(self):
+        for path in PROCESS_EXAMPLES:
+            with self.subTest(path=path):
+                self.assert_refused_both_modes(touching('other/x.rs', path), path, 'the owner merges it')
+
+    def test_rename_into_or_out_of_a_process_path_is_refused(self):
+        for old, new, named in (('AGENTS.md', 'docs/agents.md', 'AGENTS.md'),
+                                ('docs/draft.md', 'docs/review.md', 'docs/review.md'),
+                                ('ci/hooks/pre-push', 'ci/pre-push', 'ci/hooks/pre-push'),
+                                ('ci/registry.toml', 'pipeline/registry.toml', 'pipeline/registry.toml')):
+            with self.subTest(old=old, new=new):
+                state = touching(dict(filename=new, previous_filename=old, status='renamed'))
+                self.assert_refused_both_modes(state, named)
+
+    def test_refusal_names_every_process_path(self):
+        self.assert_refused_both_modes(touching('AGENTS.md', 'other/x.rs', 'pipeline/registry.toml'),
+                                       'AGENTS.md, pipeline/registry.toml')
+
+    def test_ordinary_files_merge_with_the_same_record(self):
+        for check in (False, True):
+            with self.subTest(check=check):
+                result, calls = self.run_guard(touching(*ORDINARY_EXAMPLES), check=check)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len([c for c in calls if 'PUT' in c]), 0 if check else 1)
+
+    def test_every_page_of_the_file_listing_is_checked(self):
+        many = [f'other/f{i}.rs' for i in range(250)]
+        result, calls = self.run_guard(touching(*many))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_refused_both_modes(touching(*many, 'docs/review.md'), 'docs/review.md')
+
+    def test_failed_or_truncated_file_listing_refuses(self):
+        state = fixture()
+        state['fail_files'] = True
+        self.assert_refused_both_modes(state, 'file listing failed')
+        state = fixture()
+        state['pr']['changed_files'] = 2
+        self.assert_refused_both_modes(state, 'file list')
+        state = fixture()
+        del state['pr']['changed_files']
+        self.assert_refused_both_modes(state, 'changed_files')
+        state = fixture()
+        state['files'] = [dict(status='modified')]
+        self.assert_refused_both_modes(state, 'filename')
+
+    def test_file_list_is_read_again_before_the_write(self):
+        state = fixture()
+        state['changed_listing'] = [dict(filename='AGENTS.md')]
+        self.assert_refused_both_modes(state, 'AGENTS.md')
+
+    def test_00_no_review_refuses_merge(self):
+        state = fixture()
+        state['comments'] = []  # merged by hand, as it once happened
+        self.assert_refused(state, 'no recorded review')
+
+    def test_every_cross_vendor_direction_merges_pinned_head(self):
+        for implementer, reviewer in [('GPT gpt-6.1-sol', 'Claude Opus 5.5'), ('Claude Sonnet 5.5', 'GPT gpt-6.1-sol'),
+                                      ('Grok 4.7', 'Claude Opus 5.5')]:
+            with self.subTest(implementer=implementer):
+                result, calls = self.run_guard(fixture(implementer, reviewer))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                writes = [c for c in calls if 'PUT' in c]
+                self.assertEqual(len(writes), 1)
+                self.assertIn('sha=' + HEAD, writes[0])
+                self.assertIn('merge_method=merge', writes[0])
+                self.assertIn('repos/owner/repo/pulls/123/merge', writes[0])
+
+    def test_check_does_not_mutate(self):
+        result, calls = self.run_guard(fixture(), check=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any('PUT' in c or 'DELETE' in c or c[:2] == ['pr', 'edit'] for c in calls))
+        self.assertFalse(any('/git/ref/heads/issue-' in c[1] for c in calls))
+
+    def test_confirmed_merge_cleans_label_and_encoded_same_repo_branch(self):
+        result, calls = self.run_guard(fixture())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        label = ['pr', 'edit', '123', '--repo', 'owner/repo', '--remove-label', 'review:needed']
+        read = ['api', 'repos/owner/repo/git/ref/heads/issue-126%2Freview-merge-guard']
+        delete = ['api', 'repos/owner/repo/git/refs/heads/issue-126%2Freview-merge-guard', '--method', 'DELETE']
+        self.assertIn(label, calls)
+        self.assertIn(read, calls)
+        self.assertIn(delete, calls)
+        merge_index = next(i for i, c in enumerate(calls) if 'PUT' in c)
+        self.assertGreater(calls.index(label), merge_index)
+        self.assertGreater(calls.index(read), merge_index)
+        self.assertGreater(calls.index(delete), calls.index(read))
+
+    def test_cleanup_failures_warn_without_failing_confirmed_merge(self):
+        for failures in (dict(fail_label=True), dict(fail_branch=True),
+                         dict(fail_label=True, fail_branch=True)):
+            with self.subTest(failures=failures):
+                state = fixture()
+                state.update(failures)
+                result, calls = self.run_guard(state)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('merged reviewed head', result.stdout)
+                self.assertNotIn('refused', result.stderr)
+                self.assertIn('warning:', result.stderr)
+                self.assertTrue(any(c[:2] == ['pr', 'edit'] for c in calls), calls)
+                self.assertTrue(any('DELETE' in c for c in calls), calls)
+                if failures.get('fail_label'):
+                    self.assertIn('label cleanup failed', result.stderr)
+                if failures.get('fail_branch'):
+                    self.assertIn('branch cleanup failed', result.stderr)
+
+    def test_branch_cleanup_skips_unsafe_or_absent_heads(self):
+        for head in (dict(sha=HEAD, ref='', repo=dict(full_name='owner/repo')),
+                     dict(sha=HEAD, ref='dev', repo=dict(full_name='owner/repo')),
+                     dict(sha=HEAD, ref='main', repo=dict(full_name='owner/repo'))):
+            with self.subTest(head=head):
+                state = fixture()
+                state['pr']['head'] = head
+                result, calls = self.run_guard(state)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(any('DELETE' in c for c in calls), calls)
+                self.assertEqual([c[1] for c in calls if '/git/ref/' in c[1]],
+                                 ['repos/owner/repo/git/ref/heads/dev'] * 2)
+
+    def test_live_branch_missing_or_advanced_is_not_deleted(self):
+        for change in (dict(missing_branch=True), dict(branch_sha=OTHER)):
+            with self.subTest(change=change):
+                state = fixture()
+                state.update(change)
+                result, calls = self.run_guard(state)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(any('DELETE' in c for c in calls), calls)
+                self.assertTrue(any('/git/ref/heads/issue-' in c[1] for c in calls), calls)
+
+    def test_rejects_bad_evidence(self):
+        cases = []
+        def add(change, message):
+            state = fixture()
+            change(state)
+            cases.append((state, message))
+        add(lambda s: s['comments'][0].update(body='Review-by: Claude Opus\nLooks good'), 'Pipeline-review')
+        add(lambda s: s['comments'][0]['user'].update(login='stranger'), 'repository owner')
+        add(lambda s: s['pr'].update(body='Implemented-by: Unknown model'), 'unknown vendor')
+        add(lambda s: s['pr'].update(draft=True), 'open, non-draft')
+        add(lambda s: s['pr'].update(state='closed'), 'open, non-draft')
+        add(lambda s: s['pr']['base'].update(ref='main'), 'target dev')
+        add(lambda s: s['pr'].update(labels=[dict(name='review:owner')]), 'review:needed')
+        add(lambda s: s['pr']['labels'].append(dict(name='review:changes')), 'review:needed')
+        add(lambda s: s.update(changed_head=OTHER), 'head')
+        add(lambda s: s.update(changed_base=OTHER), 'base')
+        add(lambda s: s.update(changed_comments=[]), 'no recorded review')
+        add(lambda s: s['comments'][0].update(body='Review-by: Claude Opus\nPipeline-review: {oops}'), 'Expecting')
+        add(lambda s: s.update(fail_api=True), 'gh')
+        add(lambda s: s['comments'].append(dict(id=11, body='Review-by: GPT\nchanges', user=dict(login='owner'))), 'latest review')
+        for state, message in cases:
+            with self.subTest(message=message):
+                self.assert_refused(state, message)
+
+    def test_record_validation_cli(self):
+        for key, value, message in [('head', OTHER, 'head'), ('base', OTHER, 'base'), ('ci', 'fail', 'CI'),
+                                    ('findings', [dict(severity='blocking', file='x', line=1, problem='bad', fix='fix')], 'blocking')]:
+            state = fixture()
+            record = json.loads(state['comments'][0]['body'].split('Pipeline-review: ')[1])
+            record[key] = value
+            state['comments'][0]['body'] = 'Review-by: Claude Opus\nPipeline-review: ' + json.dumps(record)
+            with self.subTest(key=key):
+                self.assert_refused(state, message)
+
+    # CI failures the change did not cause (docs/review.md, CI failures outside the change).
+
+    def test_a_passed_second_run_after_outside_failures_merges(self):
+        for first in (failed(failure()), failed(failure(272, 'recorded')), failed(failure(why='host')),
+                      failed(failure(), failure(272), failure(329, 'recorded'))):
+            with self.subTest(first=first):
+                result, calls = self.run_guard(with_runs(first, PASSED))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len([c for c in calls if 'PUT' in c]), 1)
+        # Each named issue is read once per validation, and again before the write.
+        self.assertEqual(sorted(c[1] for c in calls if re.search(r'/issues/\d+$', c[1])),
+                         ['repos/owner/repo/issues/272'] * 2 + ['repos/owner/repo/issues/329'] * 2)
+
+    def test_the_documented_example_merges(self):
+        state = with_runs(PASSED)
+        state['comments'][0]['body'] = documented_review()
+        result, calls = self.run_guard(state)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_ci_runs_that_do_not_add_up_are_refused(self):
+        # PolicyTests has the rest of the malformed forms.
+        one = failed(failure())
+        for ci, ci_runs, message in (
+                ('pass', [], 'one or two'), ('pass', [one, one, PASSED], 'one or two'),
+                ('pass', [one], 'last CI run'), ('fail', [one, PASSED], 'last CI run'),
+                ('pass', [failed(), PASSED], 'at least one failure'),
+                ('pass', [dict(PASSED, failures=[failure()])], 'passed CI run'),
+                ('pass', [failed(failure(issue=None)), PASSED], 'second CI run'),
+                ('pass', [failed(failure(), failure(why=None)), PASSED], 'second CI run'),
+                ('pass', [failed(failure(why='flaky')), PASSED], 'why'),
+                # The runs add up, but CI did not pass.
+                ('fail', [one, one], 'merge-result CI must pass')):
+            with self.subTest(ci=ci, ci_runs=ci_runs):
+                self.assert_refused(with_runs(*ci_runs, ci=ci), message)
+
+    def test_a_record_without_ci_runs_is_refused(self):
+        state = fixture()
+        first, line = state['comments'][0]['body'].split('\nPipeline-review: ')
+        record = json.loads(line)
+        del record['ci_runs']
+        state['comments'][0]['body'] = first + '\nPipeline-review: ' + json.dumps(record)
+        self.assert_refused_both_modes(state, 'must list its CI runs')
+
+    def test_a_blocking_finding_still_refuses_after_a_passed_second_run(self):
+        self.assert_refused(with_runs(failed(failure()), PASSED, findings=[BLOCKING]), 'blocking finding')
+
+    def test_named_issues_must_exist_and_be_older_than_the_review(self):
+        for number, why, message in ((999, 'untouched', 'issue #999'), (313, 'recorded', '#313 is a pull request'),
+                                     (400, 'host', '#400 is not older'), (401, 'untouched', '#401 is not older')):
+            with self.subTest(number=number, why=why):
+                # The second failure names it: every one is checked.
+                self.assert_refused(with_runs(failed(failure(), failure(number, why)), PASSED), message)
+
+    def test_untouched_is_refused_if_the_change_touches_what_the_tests_run(self):
+        untouched = failed(failure(272, 'recorded'), failure()), PASSED
+        for entry in ('Sources/TilingLayout/Layout.swift', 'Makefile',
+                      dict(filename='ci/new', previous_filename='Package.swift', status='renamed')):
+            with self.subTest(entry=entry):
+                self.assert_refused(with_runs(*untouched, files=('ci/x', entry)), 'recorded as untouched')
+        # The other evidence does not rest on the files.
+        for why in ('recorded', 'host'):
+            with self.subTest(why=why):
+                result, _ = self.run_guard(with_runs(failed(failure(why=why)), PASSED, files=[p for p in UNTOUCHED_EXAMPLES if p not in PROCESS_EXAMPLES]))
+                self.assertEqual(result.returncode, 0, result.stderr)
+        # These only look like a listed path.
+        for files in (('ci/run-x', 'ci/test-run', 'Sources.md', 'x/Package.swift', 'Makefile.bak'),
+                      ('README.md', 'docs/layout.md', 'scripts/tilingmac')):
+            with self.subTest(files=files):
+                result, _ = self.run_guard(with_runs(*untouched, files=files))
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_untouched_of_an_app_test_depends_on_what_the_change_touches(self):
+        first = failed(failure(test=APP_TEST))
+        result, calls = self.run_guard(with_runs(first, PASSED, files=('docs/layout.md', 'scripts/tilingmac')))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([c for c in calls if 'PUT' in c]), 1)
+        self.assert_refused_both_modes(with_runs(first, PASSED, files=('docs/layout.md', 'Sources/TilingLayout/Layout.swift')),
+                                       'recorded as untouched', 'Sources/TilingLayout/Layout.swift')
+
+    def test_the_evidence_is_read_again_before_the_write(self):
+        state = with_runs(failed(failure()), PASSED)
+        state['changed_listing'] = [dict(filename='Sources/x.swift')]
+        self.assert_refused_both_modes(state, 'untouched')
+
+    def test_same_vendor_review_never_merges(self):
+        for name in ('Claude Opus 5.5', 'GPT gpt-6.1-sol'):
+            for job in ('review job', 'review job, same-vendor'):
+                with self.subTest(vendor=name, job=job):
+                    self.assert_refused_both_modes(fixture(name, name, job), 'own vendor never counts')
+
+    # CI is GitHub Actions: the guard reads the checks of the head itself.
+
+    def test_only_green_required_checks_on_the_reviewed_head_merge(self):
+        def refused(message, *runs, **change):
+            with self.subTest(message=message, change=change):
+                self.assert_refused_both_modes(dict(fixture(), checks=list(runs), **change), 'not green', message)
+        refused('check `ci` is missing')
+        for status in ('queued', 'in_progress', 'waiting', 'pending', 'requested'):
+            refused('check `ci` is ' + status, check_run(status=status, conclusion=None))
+        for conclusion in ('failure', 'cancelled', 'skipped', 'neutral', 'timed_out', 'action_required', 'stale',
+                           'startup_failure', None):
+            refused(f'check `ci` ended {conclusion}', check_run(conclusion=conclusion))
+        refused('missing', check_run(name='ci / other'))
+        refused('missing', check_run(app=dict(slug='somebody-else')))
+        refused('missing', check_run(app=None))
+        refused('missing', check_run(head_sha=OTHER))
+        # Every run of that name has to be green, not just one.
+        refused('ended failure', check_run(), check_run(conclusion='failure'))
+        refused('is queued', check_run(), check_run(status='queued', conclusion=None))
+        # An unrelated failure doesn't count, and is not hidden behind a page.
+        many = [check_run(name=f'x{i}', conclusion='failure') for i in range(120)]
+        result, _ = self.run_guard(dict(fixture(), checks=[*many, check_run()]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        refused('ended failure', check_run(), *many, check_run(conclusion='failure'))
+        self.assert_refused_both_modes(dict(fixture(), checks_total=2), 'incomplete list of check runs')
+
+    def test_checks_are_read_again_before_the_write(self):
+        self.assert_refused_both_modes(dict(fixture(), changed_checks=[check_run(status='queued', conclusion=None)]),
+                                       'check `ci` is queued')
+
+    def test_a_head_without_the_current_dev_is_refused(self):
+        self.assert_refused_both_modes(dict(fixture(), merge_base=OTHER), 'does not contain the current dev')
+
+    def test_a_fork_is_refused(self):
+        for repo in (None, dict(full_name='fork/repo')):
+            state = fixture()
+            state['pr']['head']['repo'] = repo
+            with self.subTest(repo=repo):
+                self.assert_refused_both_modes(state, 'branch of this repository')
+
+    def test_the_required_checks_are_jobs_of_the_workflow(self):
+        workflow = (ROOT.parent / '.github/workflows/ci.yml').read_text()
+        jobs = re.findall(r'(?m)^  (\w+):\n    name: (\w+)$', workflow.split('\njobs:\n')[1])
+        required = runpy.run_path(str(GUARD))['REQUIRED_CHECKS']
+        self.assertEqual(sorted(name for _, name in jobs), sorted(required))
+        self.assertRegex(workflow, r'(?m)^  pull_request:$')
+        self.assertIn("ref: ${{ github.event.pull_request.head.sha || github.sha }}", workflow)
+        for weaker in ('continue-on-error', 'if:', 'paths', 'pull_request_target'):
+            self.assertNotIn(weaker, workflow)
+
+    def test_grok_implements_but_never_reviews(self):
+        for implementer in ('Claude Sonnet 5.5', 'GPT gpt-6.1-sol', 'Grok 4.7'):
+            with self.subTest(implementer=implementer):
+                self.assert_refused(fixture(implementer, 'Grok 4.7'), 'Grok only implements')
+        # The name must be the whole first word.
+        self.assert_refused(fixture('Grokking 1'), 'unknown vendor')
+
+    def test_app_identity_on_both_sides_of_app_since(self):
+        # A review posted just before the switch still merges under the owner's
+        # login; after it only the bot's does.
+        # The lease is written with an App token, here from a stub beside the guard.
+        private = tempfile.TemporaryDirectory()
+        self.addCleanup(private.cleanup)
+        lease_tests['private_copy'](private.name, 'merge-reviewed')
+        (Path(private.name) / 'pipeline-token').write_text('print("ghs_stub")\n')
+        for login, at, ok in (('owner', '2027-01-15T11:59:00Z', True), (BOT, '2027-01-15T12:01:00Z', True),
+                              ('owner', '2027-01-15T12:01:00Z', False), (BOT, '2027-01-15T11:59:00Z', False)):
+            with self.subTest(login=login, at=at):
+                state = fixture()
+                state['registry'] = registry_toml('app', SINCE)
+                state['comments'][0].update(user=dict(login=login), created_at=at)
+                if ok:
+                    result, calls = self.run_guard(state, guard=Path(private.name) / 'merge-reviewed')
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(len([c for c in calls if 'PUT' in c]), 1)
+                else:
+                    self.assert_refused(state, 'review must be posted by')
+                # The registry is read at the dev commit the guard checks, never from the PR,
+                # for the first validation and again for the one before the write.
+                reads = [c[1] for c in self.run_guard(state, check=True)[1] if '/contents/' in c[1]]
+                self.assertEqual(reads, ['repos/owner/repo/contents/pipeline/registry.toml?ref=' + BASE] * (2 if ok else 1))
+
+    def test_invalid_or_missing_registry_refuses_merge(self):
+        state = fixture()
+        state['registry'] = registry_toml('app')
+        self.assert_refused(state, 'app_since')
+
+    def test_rounds_cli_reads_and_changes_nothing(self):
+        state = fixture()
+        state['comments'] = [dict(id=1, body=review_record(findings=[BLOCKING]), user=dict(login='owner')),
+                             dict(id=2, body='Owner decision: go on', user=dict(login='owner')),
+                             dict(id=3, body=review_record(ci='fail'), user=dict(login='owner'))]
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            (p / 'github.json').write_text(json.dumps(state))
+            (p / 'gh').write_text(FAKE_GH)
+            (p / 'gh').chmod(0o755)
+            env = dict(os.environ, PATH=d + os.pathsep + os.environ['PATH'], FAKE_GITHUB=str(p / 'github.json'))
+            result = subprocess.run([str(GUARD), '--repo', 'owner/repo', '--rounds', '123'],
+                                    text=True, capture_output=True, env=env)
+            calls = json.loads((p / 'github.json').read_text())['calls']
+        self.assertEqual((result.returncode, result.stdout), (0, '1\n'), result.stderr)
+        self.assertFalse(any('PUT' in c or 'DELETE' in c or c[0] != 'api' for c in calls), calls)
+
+    def assert_rounds(self, bodies, expected):
+        comments = [dict(id=k, body=body, user=dict(login='owner')) for k, body in enumerate(bodies)]
+        result, _ = self.run_guard(dict(fixture(), comments=comments), extra=['--rounds'])
+        self.assertEqual((result.returncode, result.stdout), (0, f'{expected}\n'), result.stderr)
+
+    def test_rounds_cli_leaves_out_failures_outside_the_change(self):
+        outside = [failed(failure()), failed(failure(272, 'recorded'))]
+        old = json.loads(review_record(ci='fail').split('Pipeline-review: ')[1])
+        del old['ci_runs']
+        bodies = {'only outside failures': (review_record(ci='fail', ci_runs=outside), 0),
+                  'a blocking finding too': (review_record(ci='fail', ci_runs=outside, findings=[BLOCKING]), 1),
+                  'a failure without why': (review_record(ci='fail', ci_runs=[failed(failure(), failure(why=None))]), 1),
+                  'an old record': ('Review-by: Claude Opus\nPipeline-review: ' + json.dumps(old), 1)}
+        for name, (body, expected) in bodies.items():
+            with self.subTest(name):
+                self.assert_rounds([body], expected)
+        self.assert_rounds([body for body, _ in bodies.values()], 3)
+
+    def test_three_rounds_of_outside_failures_count_nothing(self):
+        for new, expected in ((True, 0), (False, 3)):
+            with self.subTest(new=new):
+                self.assert_rounds([outside_round(*r, new=new) for r in OUTSIDE_ROUNDS], expected)
+
+    def test_head_moves_on_server_merge_is_refused(self):
+        # GitHub's SHA-pinned merge can fail after local validation. Treat its
+        # refusal as a failed operation, never as permission to retry unpinned.
+        state = fixture()
+        state['merged'] = False
+        result, calls = self.run_guard(state)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len([c for c in calls if 'PUT' in c]), 1)
+        self.assertIn('sha=' + HEAD, next(c for c in calls if 'PUT' in c))
+
+    def test_merge_failure_retains_review_label(self):
+        state = fixture()
+        state['merged'] = False
+        result, calls = self.run_guard(state)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any('DELETE' in c or c[:2] == ['pr', 'edit'] for c in calls))
+        self.assertFalse(any('/git/ref/heads/issue-' in c[1] for c in calls))
+
+    # The lease `merge` (docs/pipeline.md, GitHub leases).
+
+    def test_merge_lease_spans_the_last_dev_read_and_the_merge(self):
+        result, _ = self.run_guard(fixture())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.after['events'], ['dev', 'held', 'dev', 'held', 'merge', 'released'])
+        # --check writes nothing, a lease neither.
+        self.run_guard(fixture(), check=True)
+        self.assertEqual(self.after['events'], ['dev', 'dev'])
+
+    def held(self, minutes):
+        beat = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+        return dict(state='held', run='other', beat=beat)
+
+    def test_busy_merge_lease_stops_the_merge(self):
+        state = dict(fixture(), lease=self.held(1))
+        result, calls = self.run_guard(state, extra=['--wait', '0'])
+        self.assertEqual((result.returncode, self.after['events']), (4, ['dev']), result.stderr)
+        self.assertIn('another run holds the lease', result.stderr)
+        self.assertEqual(self.after['lease'], state['lease'])
+        # A stale or released one is taken over.
+        for lease in (self.held(31), dict(self.held(1), state='released')):
+            with self.subTest(lease=lease):
+                result, _ = self.run_guard(dict(fixture(), lease=lease), extra=['--wait', '0'])
+                self.assertEqual((result.returncode, self.after['lease']['state']), (0, 'released'), result.stderr)
+        self.assertEqual(self.run_guard(fixture(), extra=['--wait', '301'])[0].returncode, 1)
+
+    def test_lost_merge_lease_stops_the_merge(self):
+        for steal, status in (('taken', 4), ('beat', 3)):
+            with self.subTest(steal=steal):
+                result, calls = self.run_guard(dict(fixture(), steal=steal), extra=['--wait', '0'])
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(self.after['events'][-1], 'stolen')  # no merge, and no release of the thief's
+                self.assertEqual(self.after['lease']['run'], 'thief')
+                self.assertFalse(any('PUT' in c or c[:2] == ['pr', 'edit'] for c in calls), calls)
+        # Lost after the merge was answered: it stays merged, and the thief's lease stays its own.
+        result, calls = self.run_guard(dict(fixture(), steal='released'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('warning: lease `merge` not released', result.stderr)
+        self.assertEqual(self.after['lease']['run'], 'thief')
+        self.assertTrue(any(c[:2] == ['pr', 'edit'] for c in calls), calls)
+
+    def test_errors_under_the_merge_lease_release_it(self):
+        for change, message, merges in ((dict(changed_base=OTHER), 'tested base', 0), (dict(merged=False), 'refused merge', 1),
+                                        (dict(fail_merge='gh: Head branch was modified (HTTP 409)'), 'HTTP 409', 1)):
+            with self.subTest(change=change):
+                result, _ = self.run_guard(dict(fixture(), **change))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertEqual((self.after['events'][-1], self.after['events'].count('merge')), ('released', merges))
+
+    def test_unanswered_merge_keeps_the_lease(self):
+        for error in ('gh: Bad Gateway (HTTP 502)', 'error connecting to api.github.com'):
+            with self.subTest(error=error):
+                result, calls = self.run_guard(dict(fixture(), fail_merge=error))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('did not answer the merge', result.stderr)
+                self.assertEqual((self.after['events'][-1], self.after['lease']['state']), ('merge', 'held'))
+                self.assertFalse(any(c[:2] == ['pr', 'edit'] for c in calls), calls)
+
+    def test_interrupted_merge_keeps_the_lease(self):
+        # Regression: the merge may still land, but the lease was released.
+        # A guard started with SIGINT ignored, as from a shell's background job, would not notice it.
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        result, calls = self.run_guard(dict(fixture(), interrupt_merge=True))
+        self.assertEqual((self.after['events'][-1], self.after['lease']['state']), ('merge', 'held'), result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('did not answer the merge', result.stderr)
+        self.assertFalse(any(c[:2] == ['pr', 'edit'] for c in calls), calls)
+
+    def test_guard_without_its_lease_script_merges_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            alone, renamed = Path(d) / 'merge-reviewed', Path(d) / 'tiling-mac-merge-reviewed.x'
+            for copy in (alone, renamed):
+                shutil.copy(GUARD, copy)
+            result, _ = self.run_guard(fixture(), check=True, guard=alone)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            def refused(guard, message, **change):
+                with self.subTest(guard=guard.name, change=change):
+                    result, calls = self.run_guard(dict(fixture(), **change), guard=guard)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse(any('PUT' in c for c in calls), calls)
+
+            refused(alone, 'cannot take the lease `merge`')
+            shutil.copy(ROOT / 'pipeline-lock', d)
+            refused(renamed, 'private directory')
+            refused(alone, 'lease API failed', fail_lease=True)
+            # From identity "verify" on the lease needs pipeline-token too.
+            refused(alone, 'pipeline-token is missing', registry=registry_toml('verify'))
+
+    def test_the_documented_extraction_is_enough_to_merge(self):
+        steps = (ROOT.parent / 'pipeline/jobs/reviewer.md').read_text()
+        names = re.search(r'for name in ([a-z -]+); do\n.*git show "origin/dev:ci/\$name"', steps)[1].split()
+        self.assertEqual(names, ['merge-reviewed', 'pipeline-lock', 'pipeline-token'])
+        with tempfile.TemporaryDirectory() as d:
+            for name in names:
+                source = lease_tests['shortened']().encode() if name == 'pipeline-lock' else (ROOT / name).read_bytes()
+                (Path(d) / name).write_bytes(source)
+            (Path(d) / 'merge-reviewed').chmod(0o755)
+            result, _ = self.run_guard(fixture(), guard=Path(d) / 'merge-reviewed')
+        self.assertEqual((result.returncode, self.after['events'][-1]), (0, 'released'), result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

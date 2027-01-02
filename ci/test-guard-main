@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Tests ci/guard-main on its own and as git's pre-push hook against a scratch remote.
+set -euo pipefail
+guard="$(cd "$(dirname "$0")" && pwd)/guard-main"
+fail() { echo "test-guard-main: $*" >&2; exit 1; }
+
+z=0000000000000000000000000000000000000000
+printf 'refs/heads/x %s refs/heads/feature %s\n' "$z" "$z" | "$guard" || fail "branch push refused"
+: | "$guard" || fail "empty push refused"
+if printf 'refs/heads/x %s refs/heads/main %s\n' "$z" "$z" | "$guard" 2>/dev/null; then fail "main push allowed"; fi
+if printf 'refs/heads/a %s refs/heads/ok %s\nrefs/heads/b %s refs/heads/main %s\n' "$z" "$z" "$z" "$z" \
+  | "$guard" 2>/dev/null; then fail "main among several refs allowed"; fi
+if printf 'refs/heads/x %s refs/heads/dev %s\n' "$z" "$z" | "$guard" 2>/dev/null; then fail "dev push allowed"; fi
+printf 'refs/heads/x %s refs/heads/develop %s\n' "$z" "$z" | "$guard" || fail "branch named like dev refused"
+
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+git init -q --bare "$tmp/remote.git"
+git init -q -b main "$tmp/work"
+mkdir "$tmp/hooks"; printf '#!/usr/bin/env bash\nexec "%s"\n' "$guard" > "$tmp/hooks/pre-push"; chmod +x "$tmp/hooks/pre-push"
+g() { git -C "$tmp/work" -c core.hooksPath="$tmp/hooks" -c user.name=ci -c user.email=ci@example.invalid "$@"; }
+g commit -q --allow-empty -m init
+g remote add origin "$tmp/remote.git"
+if g push -q origin main 2>"$tmp/err"; then fail "git push to main succeeded"; fi
+grep -q "not allowed" "$tmp/err" || fail "git push to main failed without the guard's message"
+if g push -q origin main:refs/heads/dev 2>"$tmp/err"; then fail "git push to dev succeeded"; fi
+grep -q "pushing to dev is not allowed" "$tmp/err" || fail "git push to dev failed without the guard's message"
+for name in locks/x runs/test/vendor/host; do
+  if g push -q origin "main:refs/pipeline/$name" 2>"$tmp/err"; then fail "pipeline push succeeded"; fi
+  grep -q "reserved for ci/pipeline-lock" "$tmp/err" || fail "pipeline push failed without guard"
+done
+g push -q origin main:refs/heads/feature || fail "git push of a branch failed"
+for b in main dev; do
+  if git -C "$tmp/remote.git" rev-parse -q --verify "refs/heads/$b" >/dev/null; then fail "$b exists on the remote"; fi
+done
+echo "guard-main: pushes to main and dev refused, branch pushes allowed"

@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Waits for GitHub Actions, and brings a pull request's branch up to date with dev
+(docs/pipeline.md, CI on GitHub Actions).
+
+    ci/pipeline-checks wait --repo OWNER/NAME --sha SHA [--for SECONDS]
+    ci/pipeline-checks update --repo OWNER/NAME --head SHA [--for SECONDS] PR
+
+wait: prints one JSON line {"sha","state","reasons"}. Which checks are required and
+what counts as green is decided by ci/merge-reviewed beside it, as for a merge.
+Exit 0 green, 1 red, 3 not finished (or missing) after --for seconds: ask again.
+
+update: if the head already contains dev, changes nothing. Otherwise GitHub merges
+dev into the branch, pinned to --head. The new head is then checked with git, in the
+current repository: it must be the merge of exactly --head and a commit of dev, with
+the tree git itself gives that merge, so nothing else can slip in with it. Prints
+{"head","base","updated"}. The new head has no green check and no review yet: a
+record for the old head never merges it. Exit 0; 1 refused; 5 dev conflicts.
+
+Any failure to read GitHub or git is exit 2.
+"""
+
+import argparse
+import json
+import re
+import runpy
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+POLL = 20  # seconds between two looks
+
+
+class Conflict(Exception):
+    pass
+
+
+def git(*args):
+    done = subprocess.run(["git", *args], capture_output=True, text=True)
+    if done.returncode:
+        raise OSError(f"git {' '.join(args[:2])}: {(done.stderr or done.stdout).strip()}")
+    return done.stdout.strip()
+
+
+def wait(guard, args, deadline):
+    while True:
+        state, reasons = guard["check_state"](guard["check_runs_of"](args.repo, args.sha), args.sha)
+        if state != "waiting" or time.monotonic() >= deadline:
+            break
+        time.sleep(min(POLL, max(0, deadline - time.monotonic())))
+    if any("missing" in reason for reason in reasons):
+        reasons.append("a pull request that conflicts with dev starts no run")
+    print(json.dumps({"sha": args.sha, "state": state, "reasons": reasons}))
+    return {"green": 0, "red": 1, "waiting": 3}[state]
+
+
+def update(guard, args, deadline):
+    require, endpoint = guard["require"], f"repos/{args.repo}/pulls/{args.pr}"
+    pr = guard["api"](endpoint)
+    require(pr["state"] == "open" and pr["base"]["ref"] == "dev", "PR must be open and target dev")
+    require((pr["head"].get("repo") or {}).get("full_name") == args.repo, "PR must come from a branch of this repository")
+    require(pr["head"]["sha"] == args.head, "the head has moved to " + pr["head"]["sha"])
+    dev = guard["api"](f"repos/{args.repo}/git/ref/heads/dev")["object"]["sha"]
+    if guard["api"](f"repos/{args.repo}/compare/{dev}...{args.head}")["merge_base_commit"]["sha"] == dev:
+        print(json.dumps({"head": args.head, "base": dev, "updated": False}))
+        return 0
+    try:
+        guard["api"](endpoint + "/update-branch", "--method", "PUT", "-f", "expected_head_sha=" + args.head)
+    except guard["Refused"] as error:
+        if re.search(r"conflict", str(error), re.I):
+            raise Conflict(str(error)) from error
+        raise
+    while (head := guard["api"](endpoint)["head"]["sha"]) == args.head:
+        require(time.monotonic() < deadline, "GitHub has not updated the branch yet")
+        time.sleep(min(POLL, 2))
+    git("fetch", "-q", "origin", "dev", head)
+    parents = git("rev-list", "--parents", "-n", "1", head).split()[1:]
+    require(len(parents) == 2 and parents[0] == args.head, f"{head} is not a merge into the head {args.head}")
+    base = parents[1]
+    # GitHub may have merged a dev that moved after the read above, but only ever dev.
+    fetched = git("ls-remote", "origin", "refs/heads/dev").split()[0]
+    git("fetch", "-q", "origin", fetched)
+    inside = subprocess.run(["git", "merge-base", "--is-ancestor", base, fetched], capture_output=True)
+    require(inside.returncode == 0, f"{head} merges {base}, which is not on dev")
+    tree = git("merge-tree", "--write-tree", args.head, base).splitlines()[0]
+    require(tree == git("rev-parse", head + "^{tree}"), f"{head} holds more than the merge of dev; review it in full")
+    print(json.dumps({"head": head, "base": base, "updated": True}))
+    return 0
+
+
+def sha(value):
+    if not re.fullmatch("[0-9a-f]{40}", value):
+        raise argparse.ArgumentTypeError("a full commit SHA is needed")
+    return value
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, pin in (("wait", "--sha"), ("update", "--head")):
+        command = commands.add_parser(name)
+        command.add_argument("--repo", required=True, help="owner/repository")
+        command.add_argument(pin, required=True, type=sha)
+        command.add_argument("--for", dest="seconds", type=int, default=540 if name == "wait" else 120,
+                             help="maximum seconds to wait")
+        if name == "update":
+            command.add_argument("pr", type=int)
+    args = parser.parse_args(argv)
+    here = Path(__file__).resolve()
+    # As in ci/janitor: never load a sibling of a lone copy in a shared temporary directory.
+    if here.name != "pipeline-checks":
+        print("extract pipeline-checks and merge-reviewed together in a private directory", file=sys.stderr)
+        return 2
+    try:
+        guard = runpy.run_path(str(here.with_name("merge-reviewed")))
+    except OSError as error:
+        print(f"pipeline-checks: cannot load merge-reviewed: {error}", file=sys.stderr)
+        return 2
+    try:
+        return {"wait": wait, "update": update}[args.command](guard, args, time.monotonic() + args.seconds)
+    except Conflict as error:
+        print(f"pipeline-checks: dev conflicts with the branch: {error}", file=sys.stderr)
+        return 5
+    except guard["Refused"] as error:
+        print(f"pipeline-checks: {error}", file=sys.stderr)
+        return 2 if str(error).startswith("gh failed") else 1
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        print(f"pipeline-checks: {type(error).__name__}: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

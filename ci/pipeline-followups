@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""The merged pull requests whose review findings nobody has answered yet
+(docs/pipeline.md, Follow-ups).
+
+    ci/pipeline-followups --repo OWNER/NAME [PR]
+
+Prints one JSON line {"pull_requests":[{"number","merge_commit","reviews":[url],
+"fixed_by":[url]}]}, oldest merge first: the pull requests into dev merged from
+SINCE on that have a review record with findings and no answer. An answer is an
+issue, open or closed, with the pull request's marker or the exact title, or a
+comment `Follow-ups: none` of the pipeline's identity. With PR it checks that one
+only. Review records are read as ci/merge-reviewed reads them; a `Review-by:`
+comment it cannot read is named on stderr and does not count. It writes nothing.
+Exit 1, with nothing on stdout, if GitHub cannot be read completely.
+"""
+
+import argparse
+import json
+import re
+import runpy
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Pull requests merged before the pipeline was installed are not listed.
+SINCE = datetime(2027, 1, 2, tzinfo=timezone.utc)
+
+MARKER = '<!-- pipeline-followups: #{} -->'
+TITLE = 'Follow-ups from #{}'
+NONE = 'Follow-ups: none'
+
+
+def merged_into_dev(guard, pr):
+    return (pr['base']['ref'] == 'dev' and pr['merged_at'] is not None
+            and guard['utc'](pr['merged_at']) >= SINCE)
+
+
+def has_issue(number, issues):
+    """Whether an issue answers the pull request. `issues` as GitHub lists them,
+    pull requests among them."""
+    return any('pull_request' not in i
+               and (i['title'] == TITLE.format(number) or MARKER.format(number) in (i['body'] or ''))
+               for i in issues)
+
+
+def entry(guard, pr, comments, owner, reg):
+    """The entry of a merged pull request if its review findings are unanswered, else
+    None. `comments` are its comments, oldest first."""
+    reviews, fixed, findings = [], [], False
+    for c in comments:
+        body = c.get('body') or ''
+        login, identity = c['user']['login'], guard['review_author'](c, owner, reg)
+        if body.startswith(NONE) and login == identity:
+            return None
+        if body.startswith('Review-by:') and login == identity:
+            reviews.append(c['html_url'])
+            try:
+                findings = bool(guard['checked_record'](body)['findings']) or findings
+            except (guard['Refused'], ValueError, TypeError) as exc:
+                print(f'pipeline-followups: warning: #{pr["number"]}: cannot read the review record in '
+                      f'{c["html_url"]}: {exc}', file=sys.stderr)
+        # A `Fixed-by:` line proves nothing, it only says where to look; an owner's
+        # session posts its own under the owner's login.
+        elif body.startswith('Fixed-by:') and login in (identity, owner):
+            fixed.append(c['html_url'])
+    if not findings:
+        return None
+    merge = pr['merge_commit_sha']
+    guard['require'](guard['sha'](merge), f'#{pr["number"]} is merged but GitHub names no merge commit')
+    return {'number': pr['number'], 'merge_commit': merge, 'reviews': reviews, 'fixed_by': fixed}
+
+
+def listing(guard, endpoint):
+    """Every page of a listing. gh exits non-zero if any page fails."""
+    pages = guard['api'](endpoint, '--paginate', '--slurp')
+    guard['require'](isinstance(pages, list) and all(isinstance(p, list) for p in pages),
+                     'unexpected answer for ' + endpoint)
+    return [item for page in pages for item in page]
+
+
+def unanswered(guard, repo, number):
+    """The entries, for every pull request or for `number` only."""
+    api = guard['api']
+    owner = api(f'repos/{repo}')['owner']['login']
+    reg = guard['registry_at'](repo, api(f'repos/{repo}/git/ref/heads/dev')['object']['sha'])
+    # Oldest first: an item added while the pages are read then shifts none past us.
+    order = 'sort=created&direction=asc&per_page=100'
+    if number is None:
+        prs = listing(guard, f'repos/{repo}/pulls?state=closed&base=dev&{order}')
+    else:
+        prs = [api(f'repos/{repo}/pulls/{number}')]
+    prs = {p['number']: p for p in prs if merged_into_dev(guard, p)}
+    if not prs:
+        return []
+    # The issue list, not the search, which lags behind.
+    issues = listing(guard, f'repos/{repo}/issues?state=all&{order}')
+    prs = {n: p for n, p in prs.items() if not has_issue(n, issues)}
+    if not prs:
+        return []
+    comments = {n: [] for n in prs}
+    if number is None:
+        # One listing for the whole repository instead of one request per pull request.
+        # Nobody comments on a pull request before it exists.
+        since = min(guard['utc'](p['created_at']) for p in prs.values()).strftime('%Y-%m-%dT%H:%M:%SZ')
+        for c in listing(guard, f'repos/{repo}/issues/comments?since={since}&{order}'):
+            found = re.search(r'/issues/(\d+)$', c['issue_url'])
+            guard['require'](found, 'a comment names no issue: ' + c['issue_url'])
+            if int(found[1]) in comments:
+                comments[int(found[1])].append(c)
+    else:
+        comments[number] = guard['comments_for'](repo, number)
+    entries = []
+    for n, pr in sorted(prs.items(), key=lambda item: (guard['utc'](item[1]['merged_at']), item[0])):
+        found = entry(guard, pr, comments[n], owner, reg)
+        if found:
+            entries.append(found)
+    return entries
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('pr', type=int, nargs='?', help='check this pull request only')
+    parser.add_argument('--repo', required=True, help='owner/repository')
+    args = parser.parse_args()
+    here = Path(__file__).resolve()
+    # As in ci/janitor: never load a sibling of a lone copy in a shared temporary directory.
+    if here.name != 'pipeline-followups':
+        sys.exit('extract pipeline-followups and merge-reviewed together in a private directory')
+    try:
+        guard = runpy.run_path(str(here.with_name('merge-reviewed')))
+    except OSError as exc:
+        sys.exit('pipeline-followups: cannot load merge-reviewed: ' + str(exc))
+    try:
+        guard['require'](re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', args.repo), 'invalid repository')
+        guard['require'](args.pr is None or args.pr > 0, 'PR ID must be positive')
+        entries = unanswered(guard, args.repo, args.pr)
+    except (guard['Refused'], AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+        sys.exit(f'pipeline-followups: {type(exc).__name__}: {exc}')
+    print(json.dumps({'pull_requests': entries}))
+
+
+if __name__ == '__main__':
+    main()

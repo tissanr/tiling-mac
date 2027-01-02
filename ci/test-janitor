@@ -1,0 +1,2397 @@
+#!/usr/bin/env python3
+"""Tests for ci/janitor: unit tests of the planning rules, and an e2e test that
+runs the real ci/janitor command against a fake `gh` on PATH."""
+
+import json
+import os
+import subprocess
+import runpy
+import time
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from datetime import datetime, timedelta, timezone
+import importlib.util
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_loader = SourceFileLoader("janitor", str(HERE / "janitor"))
+janitor = importlib.util.module_from_spec(importlib.util.spec_from_loader("janitor", _loader))
+_loader.exec_module(janitor)
+NOW = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+PHASE = {"title": "Phase 0"}
+
+
+def issue(number, *names, state="OPEN", body="", milestone=PHASE, comments=(), created="2026-12-17T10:00:00Z"):
+    return {"number": number, "state": state, "labels": [{"name": n} for n in names], "body": body,
+            "milestone": milestone, "comments": list(comments), "createdAt": created}
+
+
+def pr(number, *names, state="OPEN", base="dev", head=None, body="Implemented-by: Claude\nCloses #99", draft=False):
+    return {"number": number, "state": state, "labels": [{"name": n} for n in names], "baseRefName": base,
+            "headRefName": head or f"branch-{number}", "body": body, "isDraft": draft}
+
+
+def comment(body, at="2026-12-17T10:00:00Z"):
+    return {"body": body, "createdAt": at, "author": {"login": "someone"}}
+
+
+PHASE_ISSUE = issue(1, "plan:phase", "phase:running")
+IMPL = ("plan:implementation", "agent:standard")
+NO_MILESTONE = "no valid running milestone, so no dependency-driven status changes were made"
+
+
+def dep_block(*numbers):
+    """The comment the janitor writes when it blocks an item on dependencies."""
+    return comment(janitor.BLOCK_COMMENT.format(deps=", ".join(f"#{n}" for n in numbers)))
+
+
+def run(issues, prs=(), branches=()):
+    result = janitor.plan({"issues": [PHASE_ISSUE, *issues], "prs": list(prs), "branches": list(branches)}, NOW)
+    fixes = {(f["kind"], f["number"]): f for f in result.fixes}
+    return fixes, result.human
+
+
+class Dependencies(unittest.TestCase):
+    def test_parses_depends_on_lines_only(self):
+        body = "Scope #7\nDepends on #2\n- Depends on #3, #4\n**Depends on:** expansions #5\nDepends on #2\nDepends on #<the expansion issue>"
+        self.assertEqual(janitor.dependencies(body), [2, 3, 4, 5])
+
+    def test_no_body(self):
+        self.assertEqual(janitor.dependencies(None), [])
+
+
+class ClosedItems(unittest.TestCase):
+    def test_closed_issue_loses_status(self):
+        fixes, _ = run([issue(2, *IMPL, "status:in-progress", state="CLOSED")])
+        self.assertEqual(fixes[("issue", 2)]["remove"], ["status:in-progress"])
+
+    def test_closed_issue_without_status_is_left_alone(self):
+        fixes, human = run([issue(2, *IMPL, state="CLOSED", milestone=None)])
+        self.assertEqual((fixes, human), ({}, []))
+
+    def test_merged_and_closed_prs_lose_review_labels(self):
+        fixes, _ = run([], [pr(5, "review:needed", state="MERGED"), pr(6, "review:changes", state="CLOSED"), pr(7, state="MERGED")])
+        self.assertEqual(fixes[("pr", 5)]["remove"], ["review:needed"])
+        self.assertEqual(fixes[("pr", 6)]["remove"], ["review:changes"])
+        self.assertNotIn(("pr", 7), fixes)
+
+
+def initial_labels():
+    return [{"event": "labeled", "label": {"name": name}, "created_at": "2026-12-17T10:00:02Z"}
+            for name in ("plan:implementation", "status:blocked")]
+
+
+class Unblocking(unittest.TestCase):
+    def test_initial_block_requires_creation_labels_and_outstanding_dependency(self):
+        dep = dict(issue(2, *IMPL, state="CLOSED"), closedAt="2026-12-17T11:00:00Z")
+        item = issue(3, *IMPL, "status:blocked", body="Depends on #2")
+        events = initial_labels()
+        def ready():
+            fixes, _ = run([dep, dict(item, events=events)])
+            return ("issue", 3) in fixes
+
+        self.assertTrue(ready())
+        events[1]["created_at"] = "2026-12-17T10:32:00Z"
+        self.assertFalse(ready())
+        events = initial_labels()
+        events.extend([dict(events[1], event="unlabeled"), events[1]])
+        self.assertFalse(ready())
+        events = initial_labels()
+        item["comments"] = [comment("Waiting on the owner")]
+        self.assertFalse(ready())
+        item["comments"] = []
+        dep["closedAt"] = "2026-12-17T10:00:01Z"
+        self.assertFalse(ready())
+        # A prerequisite created after the item was not one it could have been blocked by at creation.
+        dep["closedAt"] = "2026-12-17T11:00:00Z"
+        self.assertTrue(ready())
+        dep["createdAt"] = "2026-12-17T10:00:05Z"
+        self.assertFalse(ready())
+
+
+    def test_no_status_becomes_ready_when_dependencies_closed(self):
+        fixes, _ = run([issue(2, *IMPL, state="CLOSED"), issue(3, *IMPL, body="Depends on #2")])
+        self.assertEqual(fixes[("issue", 3)]["add"], ["status:ready"])
+
+    def test_no_status_becomes_blocked_with_comment_when_dependency_open(self):
+        fixes, _ = run([issue(2, *IMPL, "status:ready"), issue(3, *IMPL, body="Depends on #2")])
+        f = fixes[("issue", 3)]
+        self.assertEqual((f["add"], f["remove"]), (["status:blocked"], []))
+        self.assertIn("#2", f["comment"])
+
+    def test_ready_item_with_open_dependency_gets_blocked(self):
+        fixes, _ = run([issue(2, *IMPL, "status:ready"), issue(3, *IMPL, "status:ready", body="Depends on #2")])
+        self.assertEqual(fixes[("issue", 3)]["remove"], ["status:ready"])
+        self.assertEqual(fixes[("issue", 3)]["add"], ["status:blocked"])
+
+    def test_claimed_item_with_open_dependency_is_reported_not_blocked(self):
+        fixes, human = run([issue(2, *IMPL, "status:ready"), issue(4, *IMPL, "status:in-progress", body="Depends on #2")])
+        self.assertNotIn(("issue", 4), fixes)
+        self.assertEqual(human, ["#4: claimed, but #2 still open: should the claimant wait?"])
+
+    def test_blocked_item_with_open_dependency_stays(self):
+        fixes, human = run([issue(2, *IMPL, "status:ready"), issue(3, *IMPL, "status:blocked", body="Depends on #2")])
+        self.assertNotIn(("issue", 3), fixes)
+        self.assertEqual(human, [])
+
+    def test_dependency_block_is_cleared(self):
+        for comments in ([dep_block(2)], [dep_block(2), comment("Claimed by builder")],
+                         [comment("Blocked: the API is unclear"), dep_block(2)]):
+            fixes, human = run([issue(2, *IMPL, state="CLOSED"), issue(5, *IMPL, state="CLOSED"),
+                                issue(3, *IMPL, "status:blocked", body="Depends on #2\nDepends on #5", comments=comments)])
+            self.assertEqual(fixes[("issue", 3)]["add"], ["status:ready"], comments)
+            self.assertEqual(fixes[("issue", 3)]["remove"], ["status:blocked"])
+            self.assertEqual(fixes[("issue", 3)]["why"], "dependencies #2, #5 closed")
+            self.assertEqual(human, [])
+
+    def test_block_without_affirmative_evidence_is_reported_not_cleared(self):
+        # Regression: mixed reasons, other wording and
+        # missing comments used to count as dependency blocks.
+        cases = ([],  # no comment about blocking at all
+                 [comment("Claimed by builder")],
+                 [comment("Blocked on dependency #2 and missing credentials")],
+                 [comment("Blocked: waits for the expansion #2 to be merged")],
+                 [comment("Blocked on its `Depends on` lines")],
+                 [comment(janitor.BLOCK_COMMENT.format(deps="#2") + " Also missing credentials.")],
+                 [dep_block(2), comment("Blocked: the API is unclear")],
+                 [dep_block(2), comment("Blocked after the third review; the owner must decide")],
+                 [dep_block(7)])  # names an issue that is not a dependency
+        for comments in cases:
+            fixes, human = run([issue(2, *IMPL, state="CLOSED"), issue(7, *IMPL, state="CLOSED"),
+                                issue(3, *IMPL, "status:blocked", body="Depends on #2", comments=comments)])
+            self.assertNotIn(("issue", 3), fixes, comments)
+            self.assertEqual(len(human), 1, comments)
+            self.assertIn("#3: blocked, all dependencies closed, but no janitor dependency-block comment", human[0])
+
+    def test_block_without_dependencies_is_reported(self):
+        fixes, human = run([issue(3, *IMPL, "status:blocked", comments=[dep_block(2)])])
+        self.assertNotIn(("issue", 3), fixes)
+        self.assertIn("#3: blocked, all dependencies closed", human[0])
+
+    def test_dependency_block_pattern_is_the_janitors_comment(self):
+        self.assertTrue(janitor.DEPENDENCY_BLOCK.match(janitor.BLOCK_COMMENT.format(deps="#2, #13")))
+        self.assertFalse(janitor.DEPENDENCY_BLOCK.match(janitor.BLOCK_COMMENT.format(deps="#2 and credentials")))
+
+    def test_unblocked_comment_does_not_count_as_a_reason(self):
+        fixes, _ = run([issue(3, *IMPL, "status:blocked", comments=[comment("Blocked: unclear spec"), comment("Unblocked by the owner")])])
+        self.assertNotIn(("issue", 3), fixes)
+
+    def test_other_milestones_get_no_status_edits(self):
+        other = {"title": "Phase 1"}
+        fixes, human = run([issue(2, *IMPL, "status:ready"), issue(4, *IMPL, state="CLOSED"),
+                            issue(3, *IMPL, body="Depends on #2", milestone=other),
+                            issue(5, *IMPL, "status:ready", body="Depends on #2", milestone=other),
+                            issue(6, *IMPL, body="Depends on #4", milestone=other),
+                            issue(7, *IMPL, "status:blocked", body="Depends on #4", milestone=other)])
+        self.assertEqual(sorted(fixes), [])
+        self.assertEqual(human, [])
+
+    def test_reports_cover_other_milestones(self):
+        # Regression: report-only rules were skipped outside
+        # the running milestone.
+        other = {"title": "Phase 1"}
+        old = [comment("Claimed by builder", at="2026-12-10T00:00:00Z")]
+        fixes, human = run([issue(2, *IMPL, "status:ready"),
+                            issue(3, *IMPL, "status:ready", "status:blocked", milestone=other),
+                            issue(4, *IMPL, body="Depends on #42", milestone=other),
+                            issue(5, *IMPL, body="Depends on #5", milestone=other),
+                            issue(6, *IMPL, "status:in-progress", body="Depends on #2", milestone=other),
+                            issue(7, *IMPL, "status:in-progress", comments=old, created="2026-12-01T00:00:00Z", milestone=other)])
+        self.assertEqual(fixes, {})
+        self.assertEqual(human, [
+            "#3: has 2 status labels (status:blocked, status:ready); exactly one is expected",
+            "#4: depends on #42, which is not an issue in this repository",
+            "#5: depends on itself",
+            "#6: claimed, but #2 still open: should the claimant wait?",
+            "#7: claimed, but no open pull request and last activity 2026-12-10 00:00 UTC: is the claim stale?",
+        ])
+
+    def test_non_plan_issues_are_not_touched(self):
+        fixes, human = run([issue(3, "bug", milestone=None)])
+        self.assertEqual((fixes, human), ({}, []))
+
+    def test_missing_milestone_does_not_suppress_other_reports(self):
+        # Regression (second review of PR #68): a plan item without a milestone
+        # reported only the missing milestone.
+        old = [comment("Claimed by builder", at="2026-12-10T00:00:00Z")]
+        fixes, human = run([issue(2, *IMPL, "status:ready"),
+                            issue(3, "plan:implementation", "status:ready", "status:blocked", body="Depends on #42", milestone=None),
+                            issue(4, *IMPL, "status:in-progress", body="Depends on #2", comments=old,
+                                  created="2026-12-01T00:00:00Z", milestone=None),
+                            issue(5, *IMPL, body="Depends on #5", milestone=None),
+                            issue(6, *IMPL, body="Depends on #2", milestone=None)])
+        self.assertEqual(fixes, {})  # no milestone, so no status edits
+        self.assertEqual(human, [
+            "#3: has 0 `agent:` labels; exactly one is expected",
+            "#3: open plan item has no milestone",
+            "#3: has 2 status labels (status:blocked, status:ready); exactly one is expected",
+            "#3: depends on #42, which is not an issue in this repository",
+            "#4: open plan item has no milestone",
+            "#4: claimed, but #2 still open: should the claimant wait?",
+            "#4: claimed, but no open pull request and last activity 2026-12-10 00:00 UTC: is the claim stale?",
+            "#5: open plan item has no milestone",
+            "#5: depends on itself",
+            "#6: open plan item has no milestone",
+        ])
+
+    def test_stale_claim_is_reported_whatever_the_dependencies(self):
+        # Regression (second review of PR #68): a stale claim was reported only
+        # when all dependencies were closed and known.
+        old = [comment("Claimed by builder", at="2026-12-10T00:00:00Z")]
+        stale = "claimed, but no open pull request and last activity 2026-12-10 00:00 UTC: is the claim stale?"
+        fixes, human = run([issue(2, *IMPL, "status:ready"),
+                            issue(3, *IMPL, "status:in-progress", body="Depends on #2", comments=old, created="2026-12-01T00:00:00Z"),
+                            issue(4, *IMPL, "status:in-progress", body="Depends on #42", comments=old, created="2026-12-01T00:00:00Z"),
+                            issue(5, *IMPL, "status:in-progress", body="Depends on #5", comments=old, created="2026-12-01T00:00:00Z"),
+                            issue(6, *IMPL, "status:in-progress", "status:ready", comments=old, created="2026-12-01T00:00:00Z")])
+        self.assertEqual(fixes, {})
+        self.assertEqual(human, [
+            "#3: claimed, but #2 still open: should the claimant wait?",
+            f"#3: {stale}",
+            "#4: depends on #42, which is not an issue in this repository",
+            f"#4: {stale}",
+            "#5: depends on itself",
+            f"#5: {stale}",
+            "#6: has 2 status labels (status:in-progress, status:ready); exactly one is expected",
+            f"#6: {stale}",
+        ])
+
+    def test_unknown_and_self_dependencies_are_reported(self):
+        fixes, human = run([issue(3, *IMPL, body="Depends on #42"), issue(4, *IMPL, body="Depends on #4")])
+        self.assertEqual(fixes, {})
+        self.assertIn("#3: depends on #42", human[0])
+        self.assertIn("#4: depends on itself", human[1])
+
+
+BLOCKED_AT = "2026-12-17T08:00:00Z"
+CONFIRM = {"dependency": "janitor", "design": "resolver", "owner": "owner"}
+
+
+def record(kind, until=(), /, **changes):
+    fields = {"kind": kind, "by": "Claude, builder job", "until": list(until), "confirm": CONFIRM[kind],
+              "reason": f"the {kind} reason"}
+    fields.update(changes)
+    return "Block: " + json.dumps({k: v for k, v in fields.items() if v is not None})
+
+
+def label_event(at=BLOCKED_AT, event="labeled", name="status:blocked"):
+    return {"event": event, "label": {"name": name}, "created_at": at}
+
+
+def said(body, at="2026-12-17T09:00:00Z", login="owner", cid=None):
+    """A comment as the issue's timeline has it; `cid` is its id (default: from `at`)."""
+    return {"event": "commented", "id": cid or int(at[11:19].replace(":", "")) + 1, "body": body, "created_at": at,
+            "user": {"login": login}, "html_url": f"https://github.com/owner/name/issues/3#{at}"}
+
+
+def with_timeline(item, *events):
+    """`item` with this history, and with its comments also as `gh issue list` gives them."""
+    comments = [{"body": e["body"], "createdAt": e["created_at"], "url": e["html_url"],
+                 "author": {"login": (e["user"] or {"login": "ghost"})["login"].removesuffix("[bot]")}} for e in events if e["event"] == "commented"]
+    return dict(item, comments=comments, timeline=list(events))
+
+
+class BlockRecords(unittest.TestCase):
+    """docs/pipeline.md, Block records."""
+
+    def plan(self, *events, others=(), prs=(), body="Depends on #2", text=None):
+        """The janitor's result for the blocked #3 with this history; #2 is closed."""
+        item = with_timeline(issue(3, *IMPL, "status:blocked", body=body), *events)
+        reg = janitor.locks["parse_registry"](text or registry())
+        result = janitor.plan({"issues": [PHASE_ISSUE, issue(2, *IMPL, state="CLOSED"), item, *others],
+                               "prs": list(prs), "branches": [], "registry": reg}, NOW)
+        self.released = any(f["number"] == 3 and f["add"] == ["status:ready"] for f in result.fixes)
+        self.items = {o["number"]: o for o in result.owner_all}
+        return result
+
+    def assert_unrecorded(self, *events, **options):
+        result = self.plan(*events, **options)
+        block = result.blocks[3]
+        self.assertEqual((block["kind"], block["recorded"], self.released), (None, False, False), events)
+        self.assertEqual(self.items[3]["kind"], "unrecorded")
+        self.assertIn("#3: blocked, all dependencies closed, but no janitor", result.human[0])
+        return block
+
+    def test_dependency_record_is_released_when_until_closes(self):
+        self.assertEqual(self.plan(label_event(), said(record("dependency", [2]))).blocks, {})
+        self.assertTrue(self.released)
+        # The janitor's own comment is such a record.
+        self.plan(label_event(), said(janitor.dependency_comment([2])))
+        self.assertTrue(self.released)
+        # What it waits for need not be on a `Depends on` line, and may be a pull request.
+        waiting = said(record("dependency", [2, 5]))
+        for state, prs, others in (("OPEN", True, False), ("OPEN", False, True), ("MERGED", True, False), ("CLOSED", False, True)):
+            result = self.plan(label_event(), waiting, prs=[pr(5, state=state)] if prs else [],
+                               others=[issue(5, "bug", state=state, milestone=None)] if others else [])
+            self.assertEqual(self.released, state != "OPEN", (state, prs))
+            if state == "OPEN":
+                self.assertEqual((result.blocks[3]["kind"], result.blocks[3]["until"]), ("dependency", [2, 5]))
+                self.assertNotIn(3, self.items)  # waits, so nothing for the owner
+        self.assertEqual(result.fixes[-1]["why"], "dependencies #2, #5 closed")
+        # An open `Depends on` item holds it, whatever the record says.
+        self.plan(label_event(), said(record("dependency", [2])), body="Depends on #2, #5", others=[issue(5, *IMPL, "status:ready")])
+        self.assertFalse(self.released)
+
+    def test_design_and_owner_records_are_not_released_by_themselves(self):
+        design = said(record("design", [5], reason="contradicts docs/runtime.md"))
+        result = self.plan(label_event(), design, others=[issue(5, *IMPL, "status:ready")])
+        self.assertEqual((result.blocks[3]["kind"], result.blocks[3]["recorded"], self.released), ("design", True, False))
+        self.assertEqual((self.items, result.human), ({}, []))
+        # Once #5 is closed the janitor proposes the release (the handshake, below), and
+        # #5 closed without a merged pull request, so the owner confirms.
+        result = self.plan(label_event(), design, others=[issue(5, *IMPL, state="CLOSED")])
+        self.assertEqual((self.released, result.human), (False, []))
+        self.assertEqual((self.items[3]["kind"], self.items[3]["reason"]),
+                         ("blocked", "#5 closed, confirm the release: contradicts docs/runtime.md"))
+        result = self.plan(label_event(), said("The API is unclear.\r\n\r\n" + record("owner") + "\r\nMore prose."))
+        self.assertEqual((result.blocks[3]["kind"], self.released, result.human), ("owner", False, []))
+        self.assertEqual((self.items[3]["kind"], self.items[3]["reason"]), ("blocked", "the owner reason"))
+
+    def test_chain_through_a_design_block_ends_at_its_root(self):
+        root = with_timeline(issue(5, *IMPL, "status:blocked", milestone={"title": "Phase 1"}), label_event(), said(record("owner")))
+        self.plan(label_event(), said(record("design", [5])), others=[root])
+        self.assertEqual({n: o["kind"] for n, o in self.items.items()}, {5: "blocked"})
+
+    def test_invalid_records_are_unrecorded(self):
+        good = record("dependency", [2])
+        cases = {
+            "Block: {kind: dependency}": "not valid JSON",
+            "Block:": "not valid JSON",
+            good + " trailing": "not valid JSON",
+            "Block: [2]": "the keys must be exactly",
+            record("dependency", [2], since="now"): "the keys must be exactly",
+            record("dependency", [2], reason=None): "the keys must be exactly",
+            good[:-1] + ', "until": []}': "a key is repeated",
+            record("dependency", [2], kind="other"): "kind must be one of",
+            record("dependency", [2], kind=["dependency"]): "kind must be one of",
+            record("dependency", [2], confirm="resolver"): "confirm must be janitor for kind dependency",
+            record("design", [2], confirm="GPT"): "confirm must be resolver for kind design",
+            record("owner", confirm="janitor"): "confirm must be owner for kind owner",
+            record("dependency", [2], by=" "): "by must be one line",
+            record("dependency", [2], reason="a\nb"): "reason must be one line",
+            record("dependency", ["2"]): "until must be a list of numbers",
+            record("dependency", [True]): "until must be a list of numbers",
+            record("dependency", [3]): "of other issues",  # the item itself
+            record("dependency", [2], until="2"): "until must be a list of numbers",
+            record("dependency"): "until must be empty for kind owner",
+            record("owner", [2]): "until must be empty for kind owner",
+            good + "\n" + good: "2 `Block:` lines, not one"}
+        for body, why in cases.items():
+            with self.subTest(body=body):
+                block = self.assert_unrecorded(label_event(), said(body))
+                self.assertIn(why, block["reason"])
+
+    def test_only_the_owner_and_the_pipeline_write_records(self):
+        self.assert_unrecorded(label_event(), said(record("dependency", [2]), login="someone"))
+        self.assert_unrecorded(label_event(), dict(said(record("dependency", [2])), user=None))
+        bot = said(record("dependency", [2]), login="tiling-mac-pipeline[bot]")
+        for text, counts in ((registry(), False), (registry("verify"), False), (registry("app", "2026-12-17T08:30:00Z"), True),
+                             (registry("app", "2026-12-17T09:30:00Z"), False)):  # posted before the App wrote
+            with self.subTest(text=text):
+                self.plan(label_event(), bot, text=text)
+                self.assertEqual(self.released, counts)
+        self.plan(label_event(), said(record("dependency", [2])), text=registry("app", "2026-12-17T08:30:00Z"))
+        self.assertTrue(self.released)  # the owner's login still counts
+        # Someone else's record does not replace a design block ...
+        result = self.plan(label_event(), said(record("design", [2])), said(record("owner"), "2026-12-17T10:00:00Z", "someone"))
+        self.assertEqual(result.blocks[3]["kind"], "design")
+
+    def test_only_records_since_the_last_block_count(self):
+        old = said(record("dependency", [2]))
+        again = label_event("2026-12-17T10:00:00Z")
+        self.assert_unrecorded(label_event(), old, label_event("2026-12-17T09:30:00Z", "unlabeled"), again)
+        self.assert_unrecorded(old, again)
+        # Another label, or the same second, changes nothing.
+        self.plan(label_event(), said(record("dependency", [2]), BLOCKED_AT), label_event("2026-12-17T10:00:00Z", name="agent:standard"))
+        self.assertTrue(self.released)
+
+    def test_latest_record_supersedes(self):
+        dependency, design = record("dependency", [2]), record("design", [2])
+        later = "2026-12-17T10:00:00Z"
+        self.assertEqual(self.plan(label_event(), said(dependency), said(design, later)).blocks[3]["kind"], "design")
+        self.assertFalse(self.released)
+        self.plan(label_event(), said(design), said(dependency, later))
+        self.assertTrue(self.released)
+        self.assert_unrecorded(label_event(), said(dependency), said("Block: {", later))
+
+    def test_later_comment_on_blocking_holds_a_dependency_record(self):
+        later = "2026-12-17T10:00:00Z"
+        for login in ("owner", "someone"):
+            block = self.assert_unrecorded(label_event(), said(record("dependency", [2])), said("Blocked: no credentials", later, login))
+            self.assertEqual((block["reason"], block["comment"]), ("Blocked: no credentials", said("", later)["html_url"]))
+        self.plan(label_event(), said(record("dependency", [2])), said("Claimed by builder", later))
+        self.assertTrue(self.released)
+
+    def test_older_forms(self):
+        # A free-text block is unrecorded; the janitor's plain notice still releases.
+        self.assert_unrecorded(label_event(), said("Blocked: waits for #2"))
+        result = self.plan(label_event(), said(janitor.BLOCK_COMMENT.format(deps="#2")))
+        self.assertEqual((self.released, result.blocks), (True, {}))
+        five = issue(5, *IMPL, "status:ready")
+        result = self.plan(label_event(), said(janitor.BLOCK_COMMENT.format(deps="#2, #5")), body="Depends on #2, #5", others=[five])
+        block = result.blocks[3]
+        self.assertEqual((block["kind"], block["by"], block["until"], block["recorded"]), ("dependency", "janitor", [2, 5], False))
+        result = self.plan(body="Depends on #5", others=[five])  # blocked by its expansion, no comment
+        self.assertEqual((result.blocks[3]["kind"], result.blocks[3]["until"], self.items), ("dependency", [5], {}))
+
+    def test_unknown_until_is_reported_and_holds(self):
+        result = self.plan(label_event(), said(record("dependency", [42])))
+        self.assertFalse(self.released)
+        self.assertEqual(result.human, ["#3: its block waits for #42, which is no issue or pull request in this repository"])
+        self.assertEqual(self.items[3]["kind"], "needs-human")
+
+
+class Reports(unittest.TestCase):
+    def test_label_counts(self):
+        _, human = run([issue(3, "plan:implementation", "plan:expansion", "status:ready", "status:blocked")])
+        text = "\n".join(human)
+        self.assertIn("2 `plan:` labels", text)
+        self.assertIn("0 `agent:` labels", text)
+        self.assertIn("2 status labels", text)
+
+    def test_plan_item_without_milestone(self):
+        _, human = run([issue(3, *IMPL, "status:blocked", milestone=None)])
+        self.assertEqual(human, ["#3: open plan item has no milestone"])
+
+    def test_phase_running(self):
+        result = janitor.plan({"issues": [], "prs": []}, NOW)
+        self.assertEqual(result.human, ["`phase:running` is on 0 issues (none); exactly one is expected", NO_MILESTONE])
+        result = janitor.plan({"issues": [issue(1, "phase:running", milestone=None)], "prs": []}, NOW)
+        self.assertEqual(result.human, ["#1: `phase:running` must be on an open `plan:phase` issue",
+                                        "#1: the running phase has no milestone", NO_MILESTONE])
+        result = janitor.plan({"issues": [PHASE_ISSUE, issue(2, "plan:phase", "phase:running")], "prs": []}, NOW)
+        self.assertIn("on 2 issues (#1, #2)", result.human[0])
+        self.assertEqual(result.human[-1], NO_MILESTONE)
+
+    def test_invalid_running_marker_suppresses_status_edits(self):
+        # Regression: a closed phase issue or a bug carrying
+        # `phase:running` still supplied the milestone for status edits.
+        items = [issue(2, *IMPL, state="CLOSED"), issue(3, *IMPL, body="Depends on #2"),
+                 issue(4, *IMPL, "status:ready", body="Depends on #3"),
+                 issue(5, *IMPL, "status:blocked", body="Depends on #2", comments=[dep_block(2)]),
+                 issue(6, *IMPL, "status:in-progress", state="CLOSED")]
+        for marker in (issue(1, "plan:phase", "phase:running", state="CLOSED"), issue(1, "bug", "phase:running"),
+                       issue(1, "plan:phase", "phase:running", milestone=None)):
+            result = janitor.plan({"issues": [marker, *items], "prs": [pr(7, "review:needed", state="MERGED")]}, NOW)
+            fixes = {(f["kind"], f["number"]) for f in result.fixes}
+            self.assertEqual(fixes, {("issue", 6), ("pr", 7)}, marker)  # independent cleanup goes on
+            self.assertIn(NO_MILESTONE, result.human)
+
+    def test_stale_claim(self):
+        old = [comment("Claimed by builder", at="2026-12-15T12:00:00Z")]
+        _, human = run([issue(3, *IMPL, "status:in-progress", comments=old, created="2026-12-01T00:00:00Z")])
+        self.assertIn("#3: claimed, but no open pull request and last activity 2026-12-15 12:00", human[0])
+        _, human = run([issue(3, *IMPL, "status:in-progress", comments=old, created="")])
+        self.assertEqual(len(human), 1)
+        _, human = run([issue(3, *IMPL, "status:in-progress", created="")])
+        self.assertIn("no activity on record", human[0])
+
+    def test_claim_with_open_pr_or_recent_activity_is_fine(self):
+        old = [comment("Claimed", at="2026-12-10T00:00:00Z")]
+        _, human = run([issue(3, *IMPL, "status:in-progress", comments=old)])
+        self.assertEqual(human, [])  # created two hours ago
+        _, human = run([issue(3, *IMPL, "status:in-progress", comments=old, created="2026-12-01T00:00:00Z")],
+                       [pr(9, "review:needed", head="issue-3-thing", body="Implemented-by: Claude")])
+        self.assertEqual(human, [])
+        _, human = run([issue(3, *IMPL, "status:in-progress", comments=old, created="2026-12-01T00:00:00Z")],
+                       [pr(9, "review:needed", body="Implemented-by: Claude\nCloses #3")])
+        self.assertEqual(human, [])
+
+    def test_open_prs(self):
+        _, human = run([issue(4, *IMPL, state="CLOSED")],
+                       [pr(5), pr(6, "review:needed", "review:changes"), pr(7, "review:needed", body="Closes #4"),
+                        pr(8, base="main", head="feature"), pr(9, base="main", head="dev"),
+                        pr(11, "review:needed", draft=True)])
+        self.assertEqual(human, [
+            "PR #5: open pull request into dev has 0 `review:` labels; exactly one is expected",
+            "PR #6: open pull request into dev has 2 `review:` labels; exactly one is expected",
+            "PR #7: has no `Implemented-by:` line, so the reviewer will not review it",
+            "PR #7: closes #4, which is already closed",
+            "PR #8: targets main from feature; pull requests go into dev, and only dev → main may target main",
+        ])
+
+    def test_a_builders_pr_may_wait_for_its_checks_without_a_label(self):
+        body = "Implemented-by: Claude Opus (agent:frontier), builder job\nCloses #99"
+        said = ["PR #5: open pull request into dev has 0 `review:` labels; exactly one is expected"]
+        hours = lambda n: (NOW - timedelta(hours=n)).isoformat()
+        for what, change, expected in (
+                ("fresh", dict(createdAt=hours(1)), []), ("old", dict(createdAt=hours(4)), said),
+                ("no time on record", {}, said),
+                ("old, pushed to since", dict(createdAt=hours(9), commits=[{"committedDate": hours(1)}]), []),
+                ("somebody else's", dict(createdAt=hours(1), body="Implemented-by: Claude Opus, session\nCloses #99"), said),
+                ("a fork's", dict(createdAt=hours(1), isCrossRepository=True), said)):
+            with self.subTest(what):
+                self.assertEqual(run([], [dict(pr(5, body=body), **change)])[1], expected)
+        both = dict(pr(6, "review:needed", "review:changes", body=body), createdAt=hours(1))
+        self.assertEqual(len(run([], [both])[1]), 1)
+
+    def test_unusable_implementer_line_of_a_waiting_pr_is_an_owner_item(self):
+        # Regression: neither reviewer takes these, and nothing was reported.
+        text = "not reviewable without one plain `Implemented-by: <vendor>` line: "
+        for body, reason in (("**Implemented-by:** GPT gpt-x", "0 `Implemented-by:` lines, not one"),
+                             ("Implemented-by: Gemini 4", "`Implemented-by:` names no known vendor: Gemini 4"),
+                             ("Implemented-by: GPT gpt-x\nImplemented-by: Claude", "2 `Implemented-by:` lines, not one")):
+            with self.subTest(body=body):
+                waiting = pr(7, "review:needed", body=body)
+                self.assertEqual(run([], [waiting])[1], ["PR #7: " + text + reason])
+                self.assertEqual([(i["number"], i["reason"]) for i in stall_of([issue(2, *IMPL, "status:ready")], [waiting])["owner_items"]],
+                                 [(7, text + reason)])
+                # It is not waiting for a reviewer yet.
+                self.assertEqual(run([], [pr(7, "review:changes", body=body)])[1], [])
+        for name in ("Claude", "GPT", "Grok"):
+            self.assertEqual(run([], [pr(7, "review:needed", body=f"Implemented-by: {name} x")])[1], [], name)
+
+    def test_any_base_other_than_dev_is_reported(self):
+        # Regression: only bases of main were reported.
+        _, human = run([], [pr(5, base="release", head="feature", body=""), pr(6, base="issue-3-x", head="dev")])
+        self.assertEqual(human, [
+            "PR #5: targets release from feature; pull requests go into dev, and only dev → main may target main",
+            "PR #6: targets issue-3-x from dev; pull requests go into dev, and only dev → main may target main",
+        ])
+
+    def test_draft_prs_are_checked(self):
+        # Regression: drafts skipped every bookkeeping check.
+        _, human = run([issue(4, *IMPL, state="CLOSED")], [pr(10, draft=True, body="Closes #4")])
+        self.assertEqual(human, [
+            "PR #10: open pull request into dev has 0 `review:` labels; exactly one is expected",
+            "PR #10: has no `Implemented-by:` line, so the reviewer will not review it",
+            "PR #10: closes #4, which is already closed",
+        ])
+
+    def test_branches(self):
+        _, human = run([], [pr(5, "review:needed", head="live"), pr(6, state="MERGED", head="done"), pr(7, state="CLOSED", head="done")],
+                       ["main", "dev", "live", "done", "orphan"])
+        self.assertEqual(human, ["branch `done` has only closed/merged pull requests (#6, #7); delete it?",
+                                 "branch `orphan` has no pull request"])
+
+    def test_render(self):
+        result = janitor.Plan()
+        self.assertIn("## Would fix (0)\n- nothing", janitor.render(result, False))
+        result.fix("pr", 3, "why", remove=["review:needed"], comment="c")
+        result.report(4, "text")
+        text = janitor.render(result, True)
+        self.assertIn("# Janitor report (applied)", text)
+        self.assertIn("- PR #3: −review:needed (why, with a comment)", text)
+        self.assertIn("- #4: text", text)
+
+def stall_of(issues, prs=(), now=NOW, phase=PHASE_ISSUE):
+    result = janitor.plan({"issues": [phase, *issues], "prs": list(prs), "branches": []}, now)
+    return result.stall
+
+
+def kinds(stall):
+    return [(i["number"], i["kind"]) for i in stall["owner_items"]]
+
+
+HOLD = [comment("Blocked: waiting for the owner's answer on the API")]
+
+
+class StallRules(unittest.TestCase):
+    def test_ready_item_is_not_stalled(self):
+        stall = stall_of([issue(2, *IMPL, "status:ready"), issue(3, "bug", "question", milestone=None)])
+        self.assertEqual((stall["stalled"], stall["state"]), (False, "running"))
+        self.assertEqual(kinds(stall), [(3, "question")])  # owner items are listed whether or not it is stalled
+
+    def test_fix_makes_the_item_ready(self):
+        # After the janitor's own fixes an item with no status and no open dependency is ready.
+        self.assertFalse(stall_of([issue(2, *IMPL)])["stalled"])
+
+    def test_pr_awaiting_review_is_not_stalled(self):
+        for label in ("review:needed", "review:changes"):
+            self.assertFalse(stall_of([issue(2, *IMPL, "status:blocked", comments=HOLD)], [pr(5, label)])["stalled"], label)
+        # a pull request into another base, or one waiting for the owner, is no work for a job
+        self.assertTrue(stall_of([issue(2, *IMPL, "status:blocked", comments=HOLD)], [pr(5, "review:owner")])["stalled"])
+        self.assertTrue(stall_of([issue(2, *IMPL, "status:blocked", comments=HOLD)], [pr(5, "review:needed", base="release")])["stalled"])
+
+    def test_in_progress_with_recent_activity_is_not_stalled(self):
+        recent = [comment("Claimed by builder", at="2026-12-17T08:00:00Z")]
+        stall = stall_of([issue(2, *IMPL, "status:in-progress", comments=recent, created="2026-12-01T00:00:00Z")])
+        self.assertEqual(stall["state"], "running")
+        old = [comment("Claimed by builder", at="2026-12-10T00:00:00Z")]
+        stale = issue(2, *IMPL, "status:in-progress", comments=old, created="2026-12-01T00:00:00Z")
+        self.assertEqual(stall_of([stale])["state"], "stalled-owner")  # the stale claim is a "Needs a human" item
+        # a commit on its open pull request counts as activity
+        commits = [{"committedDate": "2026-12-17T09:30:00Z"}]
+        open_pr = dict(pr(9, "review:owner", head="issue-2-thing"), commits=commits)
+        self.assertEqual(stall_of([stale], [open_pr])["state"], "running")
+        self.assertEqual(stall_of([stale], [dict(open_pr, commits=[{"committedDate": "2026-12-16T09:30:00Z"}])])["state"], "stalled-owner")
+
+    def test_needs_a_human_items_are_owner_items(self):
+        stall = stall_of([issue(3, *IMPL, body="Depends on #42"), issue(4, *IMPL, milestone=None, body="Depends on #3")],
+                         [pr(5), pr(6, "review:needed", state="MERGED", head="x")], )
+        self.assertEqual(stall["state"], "stalled-owner")
+        self.assertEqual(kinds(stall), [(3, "needs-human"), (4, "needs-human"), (5, "needs-human")])
+        self.assertIn("depends on #42", stall["owner_items"][0]["reason"])
+        self.assertIn("0 `review:` labels", stall["owner_items"][2]["reason"])
+
+    def test_manual_block_is_an_owner_item(self):
+        for comments in (HOLD, [comment("Blocked after the third review; the owner must decide")], []):
+            stall = stall_of([issue(2, *IMPL, "status:blocked", comments=comments)])
+            self.assertEqual((stall["state"], kinds(stall)), ("stalled-owner", [(2, "unrecorded")]), comments)
+        self.assertEqual(stall_of([issue(2, *IMPL, "status:blocked", comments=HOLD)])["owner_items"][0]["reason"],
+                         "Blocked: waiting for the owner's answer on the API")
+
+    def test_block_that_waits_on_a_dependency_is_not_an_owner_item(self):
+        # The janitor's own block, an expansion's initial block (no comment) and a block placed in this very run.
+        two = issue(2, *IMPL, "status:in-progress", created="2026-12-17T10:00:00Z")
+        for item in (issue(3, *IMPL, "status:blocked", body="Depends on #2", comments=[dep_block(2)]),
+                     issue(3, *IMPL, "status:blocked", body="Depends on #2"),
+                     issue(3, *IMPL, "status:ready", body="Depends on #2")):
+            stall = stall_of([two, item])
+            self.assertEqual((stall["state"], stall["owner_items"]), ("running", []), item)
+
+    def test_dependency_chain_is_reported_once_at_its_root(self):
+        chain = [issue(2, *IMPL, "status:blocked", comments=HOLD),
+                 issue(3, *IMPL, "status:blocked", body="Depends on #2", comments=[dep_block(2)]),
+                 issue(4, *IMPL, "status:blocked", body="Depends on #3", comments=[dep_block(3)]),
+                 issue(5, *IMPL, body="Depends on #3, #4")]  # no status yet: the janitor blocks it in this run
+        stall = stall_of(chain)
+        self.assertEqual((stall["state"], kinds(stall)), ("stalled-owner", [(2, "unrecorded")]))
+        # A root in another milestone is still the root of a chain from the running milestone.
+        far = dict(chain[0], milestone={"title": "Phase 1"})
+        self.assertEqual(kinds(stall_of([far, *chain[1:]])), [(2, "unrecorded")])
+        # but a hold nothing in the running milestone waits for is not listed
+        self.assertEqual(kinds(stall_of([far, issue(6, *IMPL, "status:ready")])), [])
+
+    def test_open_questions(self):
+        stall = stall_of([issue(2, *IMPL, "status:ready"), issue(7, "question", milestone=None),
+                          issue(8, "question", state="CLOSED", milestone=None)])
+        self.assertEqual(kinds(stall), [(7, "question")])
+
+    def test_prs_only_the_owner_merges(self):
+        prs = [pr(5, base="main", head="dev"), pr(6, "review:owner", head="issue-9-x"), pr(7, "review:owner", state="MERGED", head="a"),
+               pr(8, "review:needed", head="b"), pr(10, "review:owner", base="main", head="dev")]
+        stall = stall_of([], prs)
+        self.assertEqual(kinds(stall), [(1, "phase-finished"), (5, "merge-to-main"), (6, "owner-review"), (10, "merge-to-main")])
+        stall = stall_of([issue(2, *IMPL, "status:ready")], [pr(5, "review:needed")])
+        self.assertEqual(stall["owner_items"], [])  # a PR the reviewer will take is no owner item
+
+    def test_finished_phase(self):
+        stall = stall_of([issue(2, *IMPL, state="CLOSED"), issue(3, *IMPL, milestone={"title": "Phase 1"})])
+        self.assertEqual((stall["state"], kinds(stall)), ("stalled-owner", [(1, "phase-finished")]))
+        self.assertIn("Phase 0", stall["owner_items"][0]["reason"])
+
+    def test_missing_or_invalid_phase_marker(self):
+        for marker in (issue(1, "bug", "phase:running"), issue(1, "plan:phase", "phase:running", milestone=None)):
+            stall = stall_of([issue(2, *IMPL, "status:ready"), issue(3, *IMPL, "status:blocked", comments=HOLD)], phase=marker)
+            self.assertEqual(kinds(stall), [(None, "phase")], marker)
+            self.assertIn("`phase:running` missing or invalid", stall["owner_items"][0]["reason"])
+        stall = janitor.plan({"issues": [], "prs": [], "branches": []}, NOW).stall
+        self.assertEqual((stall["state"], kinds(stall)), ("stalled-owner", [(None, "phase")]))
+
+    def test_reviewer_unavailable_is_listed_until_a_review_follows(self):
+        down = comment("Reviewer-unavailable: Codex is logged out, nothing can be reviewed")
+        review = comment("Review-by: GPT gpt-6.3-astra (review job)\nReviewed-head: abc")
+        stall = stall_of([issue(2, *IMPL, "status:blocked", comments=HOLD)], [dict(pr(5, "review:needed"), comments=[down])])
+        self.assertEqual(kinds(stall), [(2, "unrecorded"), (5, "reviewer-unavailable")])
+        self.assertIn("Codex is logged out", stall["owner_items"][1]["reason"])
+        stall = stall_of([issue(2, *IMPL, "status:blocked", comments=HOLD)], [dict(pr(5, "review:needed"), comments=[down, review])])
+        self.assertEqual(kinds(stall), [(2, "unrecorded")])
+
+    def test_unavailable_reviewer_with_waiting_pull_requests(self):
+        """docs/pipeline.md, When a reviewer is unavailable: by lease and run records."""
+        def down(prs=(pr(5, "review:needed"),), lock=None, **runs):
+            records = {f"runs/reviewer/gpt/{host}": ran("reviewer", "gpt", "gpt-x", at, outcome, host)
+                       for host, (at, outcome) in runs.items()}
+            records["runs/reviewer/claude/Mac"] = ran("reviewer", "claude", "opus")
+            if lock:
+                records["locks/reviewer-gpt"] = dict(lock, run="r")
+            result = janitor.plan({"issues": [PHASE_ISSUE, issue(2, *IMPL, "status:ready")], "prs": list(prs),
+                                   "branches": [], "records": records}, NOW)
+            self.keys = janitor.digest(result.owner_all)
+            return [o["reason"] for o in result.stall["owner_items"] if o["kind"] == "reviewer-unavailable"]
+
+        item = ["reviewer gpt unavailable, and pull requests wait for it"]
+        gated = ("2026-12-17T11:45:00Z", "usage gate")
+        self.assertEqual(down(Mac=gated), item)
+        self.assertEqual(self.keys, ["reviewer-unavailable:" + item[0]])
+        self.assertEqual(down(Mac=("2026-12-17T11:45:00Z", "error")), item)
+        self.assertEqual(down(), item)  # it never ran
+        for outcome in ("done", "nothing to do", "busy", "lost lock"):
+            self.assertEqual(down(Mac=("2026-12-17T10:00:00Z", outcome)), [], outcome)  # exactly two hours ago
+        self.assertEqual(down(Mac=("2026-12-17T09:59:59Z", "done")), item)
+        # The latest run on any host counts.
+        self.assertEqual(down(Mac=gated, Linux=("2026-12-17T11:50:00Z", "done")), [])
+        self.assertEqual(down(Mac=("2026-12-17T11:40:00Z", "done"), Linux=gated), item)
+        # A live lease means that it is running now.
+        for state, beat, items in (("held", "2026-12-17T11:30:00Z", []), ("held", "2026-12-17T11:29:59Z", item),
+                                   ("released", "2026-12-17T11:59:00Z", item)):
+            self.assertEqual(down(lock=dict(state=state, beat=beat), Mac=gated), items, (state, beat))
+        # Only while a pull request of its own waits: GPT's and Grok's wait for Claude, one without the line for nobody.
+        for waiting in ([], [pr(5, "review:changes")], [pr(5, "review:needed", state="MERGED")], [pr(5, "review:needed", base="release")],
+                        [pr(5, "review:needed", body="Implemented-by: GPT gpt-x"), pr(6, "review:needed", body="Implemented-by: Grok 4.7"),
+                         pr(7, "review:needed", body="Closes #99")]):
+            self.assertEqual(down(waiting, Mac=gated), [], waiting)
+
+    def test_stalled_unknown_adds_its_own_owner_item(self):
+        # Blocked on an open issue that is no plan item and no question: no rule names the cause.
+        stall = stall_of([issue(9, "bug", milestone=None), issue(3, *IMPL, "status:blocked", body="Depends on #9", comments=[dep_block(9)])])
+        self.assertEqual((stall["stalled"], stall["state"]), (True, "stalled-unknown"))
+        self.assertEqual(kinds(stall), [(None, "stalled-unknown")])
+        self.assertIn("#3 (agent:standard status:blocked)", stall["owner_items"][0]["reason"])
+
+    def test_owner_items_are_oldest_first(self):
+        stall = stall_of([issue(2, "question", milestone=None, created="2026-12-17T09:00:00Z"),
+                          issue(3, *IMPL, "status:blocked", comments=[comment("Blocked: hold", at="2026-12-10T00:00:00Z")], created="2026-12-01T00:00:00Z"),
+                          issue(4, "question", milestone=None, created="2026-12-01T00:00:00Z")])
+        self.assertEqual([i["number"] for i in stall["owner_items"]], [4, 3, 2])
+
+
+def cycle(issues, prs, now, previous=None, owner="owner"):
+    """One janitor run from a snapshot; `previous` is the last run's result, whose status issue body is kept."""
+    status = []
+    if previous is not None:
+        status = [issue(50, "pipeline:status", body=janitor.status_body(previous, previous.stored), milestone=None)]
+    snapshot = {"issues": [PHASE_ISSUE, *issues, *status], "prs": list(prs), "branches": []}
+    result = janitor.plan(snapshot, now)
+    janitor.decide(result, snapshot, now, lambda: owner)
+    return result
+
+
+def at(hours, day=17):
+    return datetime(2026, 12, day, 12, 0, tzinfo=timezone.utc) + timedelta(hours=hours)
+
+
+class Notification(unittest.TestCase):
+    READY = issue(2, *IMPL, "status:ready")
+    DONE = issue(2, *IMPL, state="CLOSED")
+    QUESTION = issue(5, "question", milestone=None)
+    # keeps the running milestone from being finished once #2 is done: waits on a bug, which is no owner item
+    FILLER = [issue(9, "bug", milestone=None), issue(3, *IMPL, "status:blocked", body="Depends on #9", comments=[dep_block(9)])]
+
+    def test_sequence_from_the_review_of_160(self):
+        # An owner item appears while the pipeline runs: rule 4.
+        one = cycle([self.READY, *self.FILLER, self.QUESTION], [], at(0))
+        self.assertEqual(one.stall["state"], "running")
+        self.assertEqual(one.notify, "@owner tiling-mac: 1 new need you (#5 open question)")
+        self.assertEqual(one.stored, {"state": "running", "digest": ["#5:question"], "at": "2026-12-17T12:00:00Z"})
+        # An hour later the last ready item finishes, the digest is unchanged: rule 1.
+        two = cycle([self.DONE, *self.FILLER, self.QUESTION], [], at(1), one)
+        self.assertEqual(two.stall["state"], "stalled-owner")
+        self.assertEqual(two.notify, "@owner tiling-mac stalled: 1 need you (#5 open question)")
+        self.assertEqual(two.stored["at"], "2026-12-17T13:00:00Z")
+        # Work comes back: nobody is notified, the state is stored.
+        three = cycle([self.READY, *self.FILLER, self.QUESTION], [], at(2), two)
+        self.assertEqual((three.stall["state"], three.notify), ("running", None))
+        self.assertEqual(three.stored, {"state": "running", "digest": ["#5:question"], "at": "2026-12-17T13:00:00Z"})
+        # Stalled again: rule 1 again, although digest and time are as before.
+        four = cycle([self.DONE, *self.FILLER, self.QUESTION], [], at(3), three)
+        self.assertEqual(four.notify, "@owner tiling-mac stalled: 1 need you (#5 open question)")
+
+    def test_digest_and_reminder_rules(self):
+        first = cycle([self.DONE, *self.FILLER, self.QUESTION], [], at(0))
+        self.assertTrue(first.notify)  # rule 1 from nothing
+        # unchanged within 24 hours: quiet; the stored time stays that of the notification
+        quiet = cycle([self.DONE, *self.FILLER, self.QUESTION], [], at(23), first)
+        self.assertIsNone(quiet.notify)
+        self.assertEqual(quiet.stored["at"], first.stored["at"])
+        self.assertIsNone(cycle([self.DONE, *self.FILLER, self.QUESTION], [], at(24), quiet).notify)  # exactly 24 hours is not more
+        # unchanged after 24 hours: the reminder (rule 3), which restarts the clock
+        again = cycle([self.DONE, *self.FILLER, self.QUESTION], [], at(25), quiet)
+        self.assertTrue(again.notify.startswith("@owner tiling-mac stalled: 1 need you"))
+        self.assertEqual(again.stored["at"], "2026-12-18T13:00:00Z")
+        self.assertIsNone(cycle([self.DONE, *self.FILLER, self.QUESTION], [], at(26), again).notify)
+        # a different digest while stalled notifies at once (rule 2), added or removed
+        added = cycle([self.DONE, *self.FILLER, self.QUESTION, issue(6, "question", milestone=None)], [], at(1), first)
+        self.assertEqual(added.notify, "@owner tiling-mac stalled: 2 need you (#5 open question, #6 open question)")
+        removed = cycle([self.DONE, *self.FILLER], [], at(2), added)
+        self.assertEqual(removed.stall["state"], "stalled-unknown")  # the last owner item left
+        self.assertTrue(removed.notify)
+
+    def test_new_item_while_running_notifies_once(self):
+        base = cycle([self.READY, *self.FILLER, self.QUESTION], [], at(0))
+        same = cycle([self.READY, *self.FILLER, self.QUESTION], [], at(1), base)
+        self.assertIsNone(same.notify)
+        more = cycle([self.READY, *self.FILLER, self.QUESTION, issue(6, "question", milestone=None)], [], at(2), same)
+        self.assertEqual(more.notify, "@owner tiling-mac: 1 new need you (#6 open question)")
+        self.assertIsNone(cycle([self.READY, *self.FILLER, self.QUESTION, issue(6, "question", milestone=None)], [], at(3), more).notify)
+        gone = cycle([self.READY, *self.FILLER], [], at(4), more)  # an item that leaves notifies nobody
+        self.assertEqual((gone.notify, gone.stored["digest"]), (None, []))
+        back = cycle([self.READY, *self.FILLER, self.QUESTION], [], at(5), gone)  # and counts as new when it returns
+        self.assertTrue(back.notify)
+        self.assertIsNone(cycle([self.READY, *self.FILLER], [], at(6), cycle([self.READY, *self.FILLER], [], at(0))).notify)  # no owner items, no notice
+
+    def test_stalled_unknown_wording(self):
+        items = [issue(9, "bug", milestone=None), issue(3, *IMPL, "status:blocked", body="Depends on #9", comments=[dep_block(9)])]
+        result = cycle(items, [], at(0))
+        self.assertTrue(result.notify.startswith("@owner tiling-mac stalled, cause unknown: 1 need you (stalled with no owner item"))
+        self.assertIn("**Stalled, cause unknown**", janitor.status_body(result, result.stored))
+        # from stalled-owner to stalled-unknown is a change of digest, not a new stall: rule 2
+        owner_stall = cycle([issue(3, *IMPL, "status:blocked", comments=HOLD)], [], at(0))
+        moved = cycle(items, [], at(1), owner_stall)
+        self.assertTrue(moved.notify)
+
+    def test_line_is_under_200_characters(self):
+        many = [issue(n, *IMPL, "status:blocked", comments=[comment("Blocked: " + "a long reason " * 20)]) for n in range(10, 40)]
+        result = cycle(many, [], at(0))
+        self.assertEqual(len(result.stall["owner_items"]), 30)
+        self.assertLess(len(result.notify), 200)
+        self.assertTrue(result.notify.startswith("@owner tiling-mac stalled: 30 need you (#10 "))
+        self.assertTrue(result.notify.endswith(", …)"))
+        self.assertLess(len(janitor.notify_line("x" * 300, 1, "stalled-owner", result.owner_all)), 200)
+
+    def test_hidden_line_round_trips_and_ignores_garbage(self):
+        stored = {"state": "stalled-owner", "digest": ["#5:question", "needs-human:branch `a--b` has no pull request"], "at": "2026-12-17T12:00:00Z"}
+        line = janitor.hidden_line(stored)
+        self.assertNotIn("--", line.replace("<!--", "").replace("-->", ""))
+        self.assertEqual(janitor.read_notify(f"text\n\n{line}\n"), stored)
+        for body in (None, "", "<!-- pipeline-notify: nope -->", '<!-- pipeline-notify: {"state":"x","digest":[],"at":null} -->',
+                     '<!-- pipeline-notify: {"state":"running","digest":[],"at":"yesterday"} -->',
+                     '<!-- pipeline-notify: {"state":"running","digest":"#5","at":null} -->'):
+            self.assertIsNone(janitor.read_notify(body), body)
+
+    def test_status_body(self):
+        old = [comment("Blocked: waiting for the owner", at="2026-12-14T12:00:00Z")]
+        result = cycle([self.READY, issue(3, *IMPL, "status:blocked", comments=old, created="2026-12-01T00:00:00Z"),
+                        issue(4, "question", milestone=None, created="2026-12-02T00:00:00Z")], [], at(0))
+        body = janitor.status_body(result, result.stored)
+        self.assertTrue(body.startswith("**Running** (run 2026-12-17 12:00 UTC)\n"))
+        self.assertLess(body.index("- [ ] #4 (question)"), body.index("- [ ] #3 (unrecorded)"))  # oldest first
+        self.assertIn("Running milestone: 1 ready, 0 in progress, 1 blocked, oldest block 3 d.", body)
+        self.assertEqual(janitor.read_notify(body), result.stored)
+        stalled = cycle([issue(3, *IMPL, "status:blocked", comments=HOLD)], [], at(0))
+        self.assertTrue(janitor.status_body(stalled, stalled.stored).startswith("**Stalled, waiting on the owner** (run"))
+
+    def test_status_issue_is_found_by_label(self):
+        snapshot = {"issues": [issue(8, "pipeline:status", milestone=None), issue(7, "pipeline:status", milestone=None),
+                               issue(9, "pipeline:status", state="CLOSED", milestone=None), issue(10, "bug", milestone=None)]}
+        self.assertEqual(janitor.status_issue(snapshot)["number"], 7)
+        self.assertIsNone(janitor.status_issue({"issues": [issue(10, "bug")]}))
+        # it is no plan item and no owner item
+        self.assertEqual(kinds(stall_of([issue(7, "pipeline:status", milestone=None), issue(2, *IMPL, "status:ready")])), [])
+
+
+
+def registry(identity="owner", since=None):
+    ids = 0 if identity == "owner" else 7
+    line = f'app_since = "{since}"\n' if since else ""
+    return (f'owner = "owner"\nidentity = "{identity}"\n{line}'
+            f'[app]\nid = {ids}\ninstallation = {ids}\nbot = "tiling-mac-pipeline[bot]"\n')
+
+
+def run_record(identity=None, check=None, job="builder"):
+    record = {"job": job, "vendor": "claude", "host": "mac", "run": "r", "ended": "2026-12-17T11:00:00Z", "outcome": "done"}
+    if identity:
+        record["identity"] = identity
+    if check:
+        record["identity_check"] = check
+    return record
+
+
+class Identity(unittest.TestCase):
+    """docs/pipeline.md, Job identity: the owner's step 7 and the end of the interim push."""
+
+    def result(self, text, records, now=NOW):
+        snapshot = {"issues": [PHASE_ISSUE, issue(2, *IMPL, "status:ready"), issue(5, "question", milestone=None)],
+                    "prs": [], "branches": [], "records": records,
+                    "registry": janitor.locks["parse_registry"](text)}
+        result = janitor.plan(snapshot, now)
+        janitor.decide(result, snapshot, now, lambda: "owner")
+        return result
+
+    def test_ready_for_identity_app_once_every_run_verified(self):
+        ok = run_record("verify", "ok")
+        cases = [(registry("verify"), {"runs/builder/claude/mac": ok, "runs/janitor/script/mac": dict(ok, job="janitor")}, True),
+                 (registry("verify"), {"runs/builder/claude/mac": ok, "runs/janitor/script/mac": run_record()}, False),
+                 (registry("verify"), {"runs/builder/claude/mac": run_record("verify", "error: no private key")}, False),
+                 (registry("verify"), {"runs/builder/claude/mac": run_record("owner")}, False),
+                 (registry("verify"), {"locks/builder": {"state": "released", "beat": "2026-12-17T11:00:00Z"}}, False),
+                 (registry(), {"runs/builder/claude/mac": ok}, False),
+                 (registry("app", "2026-12-20T00:00:00Z"), {"runs/builder/claude/mac": ok}, False)]
+        for text, records, ready in cases:
+            with self.subTest(text=text, records=records):
+                result = self.result(text, records)
+                items = [o for o in result.stall["owner_items"] if o["kind"] == "identity-app"]
+                self.assertEqual(bool(items), ready)
+                if ready:
+                    self.assertIsNone(items[0]["number"])
+                    self.assertIn("ready for identity `app`", items[0]["reason"])
+                    self.assertIn("identity-app:ready for identity `app`", result.stored["digest"][1])
+
+    def test_push_ends_once_the_app_posts(self):
+        for text, now, push in ((registry(), NOW, True), (registry("verify"), NOW, True),
+                                (registry("app", "2026-12-17T12:00:01Z"), NOW, True),
+                                (registry("app", "2026-12-17T12:00:00Z"), NOW, False)):
+            with self.subTest(text=text):
+                result = self.result(text, {}, now)
+                self.assertEqual(result.notify, "@owner tiling-mac: 1 new need you (#5 open question)")
+                self.assertEqual(result.push, push)
+                rendered = janitor.render(result, False)
+                self.assertEqual("Push: no, the App's mention notifies the owner" in rendered, not push)
+                self.assertIs(json.loads(janitor.as_json(result, False))["push"], push)
+        # Nothing to say, nothing to push.
+        quiet = self.result(registry(), {}, NOW)
+        janitor.decide(quiet, {"issues": [issue(50, "pipeline:status", milestone=None, body=janitor.status_body(
+            quiet, quiet.stored))], "registry": janitor.locks["parse_registry"](registry())}, NOW, lambda: "owner")
+        self.assertEqual((quiet.notify, quiet.push), (None, False))
+
+
+SCHEDULE_TOML = (registry() + '[models.claude]\nfrontier = "opus"\n[models.gpt]\nfrontier = "gpt-x"\n'
+                 + '[hosts.mac]\ntimezone = "UTC"\n'
+                 + "".join(f'[[run]]\njob = "{job}"\nvendor = "{vendor}"\nhost = "mac"\ncron = "{cron}"\n'
+                           f'enabled = {enabled}\n{extra}'
+                           for job, vendor, cron, enabled, extra in (
+                               ("builder", "claude", "0 * * * *", "true", ""),
+                               ("reviewer", "gpt", "45 * * * *", "true", 'name = "TilingMac GPT reviewer"\n'),
+                               ("janitor", "script", "55 * * * *", "true", ""),
+                               ("retro", "claude", "30 8 * * *", "false", ""))))
+SCHEDULE = janitor.locks["parse_schedule"](SCHEDULE_TOML)
+
+
+def ran(job, vendor, model, started="2026-12-17T11:50:00Z", outcome="done", host="Mac", **more):
+    return dict(job=job, vendor=vendor, host=host, run="r", model=model, started=started, ended=started,
+                outcome=outcome, summary="", **more)
+
+
+class Runs(unittest.TestCase):
+    """docs/pipeline.md, Job definitions: what the janitor reports about the registry's runs."""
+
+    def result(self, records, **more):
+        snapshot = {"issues": [PHASE_ISSUE, issue(2, *IMPL, "status:ready")], "prs": [], "branches": [],
+                    "records": records, "registry": janitor.locks["parse_registry"](registry()),
+                    "schedule": SCHEDULE, **more}
+        result = janitor.plan(snapshot, NOW)
+        janitor.decide(result, snapshot, NOW, lambda: "owner")
+        return result
+
+    def current(self):
+        return {"runs/builder/claude/Mac": ran("builder", "claude", "claude-opus-5-5"),
+                "runs/reviewer/gpt/Mac": ran("reviewer", "gpt", "gpt-x", "2026-12-17T11:45:00Z"),
+                "runs/janitor/script/Mac": ran("janitor", "script", "script", "2026-12-17T11:55:00Z")}
+
+    def test_current_runs_report_nothing(self):
+        result = self.result(self.current())
+        self.assertEqual(result.reports, [])
+        self.assertNotIn("## Runs", janitor.render(result, False))
+
+    def test_missed_run_from_cron_and_record(self):
+        records = self.current()
+        records["runs/builder/claude/Mac"] = ran("builder", "claude", "Claude Opus 5.5", "2026-12-17T10:00:00Z")
+        del records["runs/reviewer/gpt/Mac"]
+        result = self.result(records)
+        self.assertEqual(result.reports, [
+            "missed: builder/claude on mac (cron `0 * * * *`), last run 2026-12-17 10:00 UTC",
+            "missed: reviewer/gpt on mac (cron `45 * * * *`), no run record"])
+        body = janitor.status_body(result, result.stored)
+        self.assertIn("| builder | claude | Mac | 2026-12-17T10:00:00Z | done, missed |", body)
+        self.assertIn("| reviewer | gpt | mac | — | missed |", body)
+        self.assertIn("- missed: builder/claude on mac", body)
+        self.assertIn("## Runs (2)", janitor.render(result, False))
+        self.assertEqual(json.loads(janitor.as_json(result, False))["reports"], result.reports)
+
+    def test_a_running_job_is_not_missed(self):
+        records = self.current()
+        records["runs/builder/claude/Mac"].update(started="2026-12-17T08:00:00Z", ended="2026-12-17T08:00:00Z")
+        records["locks/builder-claude"] = {"state": "held", "beat": "2026-12-17T11:50:00Z", "run": "x",
+                                           "job": "builder", "vendor": "claude", "host": "Mac"}
+        self.assertEqual(self.result(records).reports, [])
+        records["locks/builder-claude"]["beat"] = "2026-12-17T11:00:00Z"
+        self.assertEqual(len(self.result(records).reports), 1)
+
+    def test_a_run_longer_than_its_interval_is_judged_by_its_end(self):
+        records = self.current()
+        long_run = dict(ran("builder", "claude", "opus", "2026-12-17T08:09:40Z"), ended="2026-12-17T11:55:00Z")
+        records["runs/builder/claude/Mac"] = long_run
+        records["locks/builder-claude"] = {"state": "released", "beat": "2026-12-17T11:55:00Z", "run": "r",
+                                           "job": "builder", "vendor": "claude", "host": "Mac"}
+        result = self.result(records)
+        self.assertEqual(result.reports, [])
+        self.assertIn("| builder | claude | Mac | 2026-12-17T11:55:00Z | done |",
+                      janitor.status_body(result, result.stored))
+        # The slot before the latest is 11:00: a run that ended before it has missed one.
+        long_run["ended"] = "2026-12-17T11:00:00Z"
+        self.assertEqual(self.result(records).reports, [])
+        long_run["ended"] = "2026-12-17T10:59:59Z"
+        self.assertEqual(self.result(records).reports, [
+            "missed: builder/claude on mac (cron `0 * * * *`), last run 2026-12-17 10:59 UTC"])
+
+    def test_only_the_scheduled_runs_own_lease_means_it_is_running(self):
+        records = self.current()
+        records["runs/janitor/script/Mac"].update(started="2026-12-17T08:00:00Z", ended="2026-12-17T08:00:00Z")
+        held = {"state": "held", "beat": "2026-12-17T11:59:00Z", "run": "x", "job": "janitor",
+                "vendor": "script", "host": "Mac"}
+        self.assertEqual(self.result({**records, "locks/janitor": held}).reports, [])
+        for other in ({"vendor": "claude"}, {"vendor": "gpt"}, {"host": "Linux"}, {"job": "builder"}):
+            with self.subTest(other=other):
+                reports = self.result({**records, "locks/janitor": dict(held, **other)}).reports
+                self.assertEqual(len(reports), 1, reports)
+                self.assertIn("missed: janitor/script on mac", reports[0])
+
+    def test_model_mismatch(self):
+        records = self.current()
+        records["runs/builder/claude/Mac"]["model"] = "claude-sonnet-5-6"
+        records["runs/reviewer/gpt/Mac"]["model"] = "gpt-x-mini"
+        records["runs/retro/claude/Mac"] = ran("retro", "claude", "haiku")  # not enabled: not compared
+        self.assertEqual(self.result(records).reports, [
+            "builder/claude on mac ran as `claude-sonnet-5-6`, the registry says `opus`",
+            "reviewer/gpt on mac ran as `gpt-x-mini`, the registry says `gpt-x`"])
+
+    def test_drift_notes_reach_the_status_body(self):
+        result = self.result(self.current(), reports=["launcher drift on mac: x differs"])
+        self.assertIn("- launcher drift on mac: x differs", janitor.status_body(result, result.stored))
+
+    def test_usage_cannot_be_read_after_a_day(self):
+        def gate(at, summary="usage unknown: no session log", outcome="usage gate"):
+            return dict(ran("reviewer", "gpt", "gpt-x", at, outcome), summary=summary)
+
+        day_old, fresh = gate("2026-12-16T11:00:00Z"), gate("2026-12-17T11:00:00Z")
+        cases = [([fresh, day_old], True),
+                 ([fresh, gate("2026-12-16T13:00:00Z")], False),  # not yet 24 h
+                 ([fresh, gate("2026-12-16T20:00:00Z", outcome="busy"), day_old], True),
+                 ([fresh, gate("2026-12-16T20:00:00Z", "", "done"), day_old], False),
+                 ([day_old, gate("2026-12-16T11:30:00Z", "", "done")], False),
+                 ([fresh, gate("2026-12-16T11:00:00Z", "at 90 %")], False)]
+        for history, unreadable in cases:
+            with self.subTest(history=history):
+                result = self.result(self.current(), usage_history={"gpt": history})
+                items = [o for o in result.stall["owner_items"] if o["kind"] == "usage-unreadable"]
+                self.assertEqual([o["reason"] for o in items],
+                                 ["usage of gpt cannot be read"] if unreadable else [])
+                if unreadable:
+                    self.assertEqual(result.stored["digest"], ["usage-unreadable:usage of gpt cannot be read"])
+
+    def test_a_neutral_latest_record_does_not_hide_unknown_usage(self):
+        listing = {f"runs/{job}/gpt/Mac": ran(job, "gpt", "gpt-x", outcome=outcome)
+                   for job, outcome in (("builder", "busy"), ("reviewer", "off"))}
+        unknown = dict(ran("reviewer", "gpt", "gpt-x", "2026-12-16T10:00:00Z", "usage gate"),
+                       summary="usage unknown: no session log")
+
+        class Stored:
+            def history(self, name):
+                return [listing[name], unknown] if "reviewer" in name else [listing[name]]
+
+        found = janitor.usage_history(Stored(), listing, NOW)
+        self.assertTrue(janitor.usage_unreadable(found.get("gpt", []), NOW))
+
+    def test_identity_ready_counts_the_enabled_runs(self):
+        verified = {"identity": "verify", "identity_check": "ok"}
+        records = {name: dict(r, **verified) for name, r in self.current().items()}
+        records["runs/builder/claude/old-host"] = ran("builder", "claude", "opus", host="old-host")
+        reg = janitor.locks["parse_registry"](registry("verify"))
+        self.assertTrue(janitor.identity_ready(reg, records, SCHEDULE))
+        del records["runs/reviewer/gpt/Mac"]
+        self.assertFalse(janitor.identity_ready(reg, records, SCHEDULE))
+
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+BLOCK_ID = 101
+PROPOSED_AT = "2026-12-17T10:00:00Z"
+GPT_BY = "GPT gpt-6.3-astra (agent:frontier), builder job"
+
+
+def closed(number, at="2026-12-17T07:00:00Z"):
+    return dict(issue(number, *IMPL, state="CLOSED"), closedAt=at)
+
+
+def merged(number, closes, implemented="Claude Opus 5.5 (agent:frontier), builder job", sha=SHA):
+    body = (f"Implemented-by: {implemented}\n" if implemented else "") + f"Closes #{closes}"
+    return dict(pr(number, state="MERGED", body=body), mergeCommit={"oid": sha}, closedAt="2026-12-17T06:00:00Z")
+
+
+def unblock(kind, at=PROPOSED_AT, login="owner", cid=None, **fields):
+    return said(f"Prose.\n\nUnblock-{kind}: " + json.dumps(fields), at, login, cid)
+
+
+def proposed(resolution=((12, SHA),), confirm="GPT", block=BLOCK_ID, cid=201, at=PROPOSED_AT, login="owner"):
+    return unblock("proposed", at, login, cid, block=block, resolution=[{"pr": n, "merge": m} for n, m in resolution],
+                   confirm=confirm)
+
+
+def ack(proposal=201, block=BLOCK_ID, by=GPT_BY, at="2026-12-17T11:00:00Z", login="owner"):
+    return unblock("ack", at, login, proposal=proposal, block=block, by=by)
+
+
+def reject(proposal=201, block=BLOCK_ID, by=GPT_BY, at="2026-12-17T11:00:00Z", login="owner", reason="#12 leaves §4 open"):
+    return unblock("reject", at, login, proposal=proposal, block=block, by=by, reason=reason)
+
+
+def withdrawn(proposal=201, at="2026-12-17T10:30:00Z", reason="#5 reopened"):
+    return unblock("withdrawn", at, proposal=proposal, reason=reason)
+
+
+PAUSE = ('paused = { since = "2026-12-14T08:00:00Z", until = "2026-12-18T00:00:00Z", '
+         'reason = "weekly GPT | limit used up" }\n')
+PAUSED_TOML = (registry() + '[models.claude]\nfrontier = "opus"\n[models.gpt]\nfrontier = "gpt-x"\n'
+               + '[hosts.mac]\ntimezone = "Europe/Berlin"\n'
+               + "".join(f'[[run]]\njob = "{job}"\nvendor = "{vendor}"\nhost = "mac"\ncron = "{cron}"\n'
+                         f'enabled = true\n{extra}'
+                         for job, vendor, cron, extra in (
+                             ("builder", "claude", "0 * * * *", ""),
+                             ("reviewer", "gpt", "45 * * * *", 'name = "TilingMac GPT reviewer"\n' + PAUSE),
+                             ("direction", "claude", "30 7 * * *", ""))))
+PAUSED_RETRO = ('[[run]]\njob = "retro"\nvendor = "claude"\nhost = "mac"\ncron = "30 8 * * *"\n'
+                'enabled = true\n' + PAUSE)
+PAUSED_CELL = "paused until 2026-12-18 00:00 UTC: weekly GPT \\| limit used up"
+ENDED = "reviewer/gpt on mac: the pause until 2026-12-18 00:00 UTC has ended; resume it or set a new `until`"
+UNAVAILABLE = "reviewer gpt unavailable, and pull requests wait for it"
+
+
+class Pauses(unittest.TestCase):
+    """docs/pipeline.md, Pausing one job: what the janitor shows."""
+
+    def result(self, now=NOW, text=PAUSED_TOML, records=None):
+        records = {"runs/reviewer/gpt/Mac": ran("reviewer", "gpt", "gpt-x", "2026-12-14T07:45:00Z")} \
+            if records is None else records
+        snapshot = {"issues": [PHASE_ISSUE, issue(2, *IMPL, "status:ready")], "prs": [pr(12, "review:needed")],
+                    "branches": [], "records": records, "registry": janitor.locks["parse_registry"](registry()),
+                    "schedule": janitor.locks["parse_schedule"](text)}
+        result = janitor.plan(snapshot, now)
+        janitor.decide(result, snapshot, now, lambda: "owner")
+        return result
+
+    def items(self, result, kind):
+        return [o["reason"] for o in result.stall["owner_items"] if o["kind"] == kind]
+
+    def test_a_paused_run_is_shown_not_missed(self):
+        result = self.result(text=PAUSED_TOML + PAUSED_RETRO)
+        self.assertEqual([line for line in result.reports if "reviewer" in line or "retro" in line], [])
+        body = janitor.status_body(result, result.stored)
+        self.assertIn(f"| reviewer | gpt | Mac | 2026-12-14T07:45:00Z | {PAUSED_CELL} |", body)
+        self.assertIn(f"| retro | claude | mac | — | {PAUSED_CELL} |", body)
+        self.assertEqual(self.items(result, "pause-ended"), [])
+        self.assertEqual(self.items(result, "reviewer-unavailable"), [])
+
+    def test_after_until_the_owner_is_asked(self):
+        until = datetime(2026, 12, 18, tzinfo=timezone.utc)
+        self.assertEqual(self.items(self.result(until), "pause-ended"), [])  # until has not passed yet
+        result = self.result(until + timedelta(seconds=1), PAUSED_TOML + PAUSED_RETRO)
+        self.assertCountEqual(self.items(result, "pause-ended"),
+                              [ENDED, ENDED.replace("reviewer/gpt", "retro/claude")])
+        self.assertEqual(self.items(result, "reviewer-unavailable"), [UNAVAILABLE])
+        self.assertEqual([line for line in result.reports if "reviewer" in line], [])  # still paused
+
+    def test_an_unpaused_run_of_the_same_reviewer_is_still_reported(self):
+        linux = ('[hosts.linux]\ntimezone = "UTC"\n[[run]]\njob = "reviewer"\nvendor = "gpt"\nhost = "linux"\n'
+                 'cron = "45 * * * *"\nenabled = true\nname = "x"\n')
+        self.assertEqual(self.items(self.result(text=PAUSED_TOML + linux), "reviewer-unavailable"), [UNAVAILABLE])
+        off = linux.replace("enabled = true", "enabled = false")
+        self.assertEqual(self.items(self.result(text=PAUSED_TOML + off), "reviewer-unavailable"), [])
+
+
+class Handshake(unittest.TestCase):
+    """docs/pipeline.md, Block records: the release handshake of a `design` block on #3
+    whose `until` is the expansion #5, closed by the merged #12 (implemented by Claude)."""
+
+    def plan(self, *after, kind="design", others=None, prs=None, now=NOW, text=None, body="", until=(5,), closers=None):
+        block = said(record(kind, list(until) if kind == "design" else [], reason="design unclear"), cid=BLOCK_ID)
+        item = with_timeline(issue(3, *IMPL, "status:blocked", body=body), label_event(), block, *after)
+        snapshot = {"issues": [PHASE_ISSUE, item, *(others if others is not None else [closed(5)])],
+                    "prs": list(prs if prs is not None else [merged(12, 5)]), "branches": [],
+                    "registry": janitor.locks["parse_registry"](text or registry()),
+                    # Who closed each `until` issue last, as GitHub records it (default: #12 closed #5).
+                    "closers": closers if closers is not None else {5: {"pr": 12}}}
+        result = janitor.plan(snapshot, now)
+        self.posts = [f["comment"] for f in result.fixes if f["number"] == 3 and f["comment"]]
+        self.released = any(f["number"] == 3 and f["add"] == ["status:ready"] for f in result.fixes)
+        self.items = {o["number"]: o for o in result.owner_all}
+        return result
+
+    def records(self):
+        """The records the janitor posts in this run, as (kind, fields)."""
+        return [janitor.unblock_record(body) for body in self.posts]
+
+    def assert_waits(self, *after, **options):
+        """Not released, nothing posted, and no owner item: the vendor's answer is awaited."""
+        result = self.plan(*after, **options)
+        self.assertEqual((self.released, self.posts, self.items), (False, [], {}), after)
+        self.assertEqual(result.stall["state"], "running")
+        return result
+
+    def test_confirmer_derivation(self):
+        claude, gpt = "Claude Sonnet 5.6 (agent:standard), builder job", GPT_BY
+        issues = {5: closed(5), 6: closed(6)}
+        closers = {5: {"pr": 12}, 6: {"pr": 13}}
+        cases = [([merged(12, 5, claude)], [5], "GPT"),
+                 ([merged(12, 5, gpt)], [5], "Claude"),
+                 ([merged(12, 5, claude), merged(13, 6, claude)], [5, 6], "GPT"),
+                 ([merged(12, 5, claude), merged(13, 6, gpt)], [5, 6], "owner"),  # mixed
+                 ([merged(12, 5, None)], [5], "owner"),  # no `Implemented-by:`
+                 ([merged(12, 5, "Codex automation")], [5], "owner"),  # names no vendor
+                 ([merged(12, 5, claude), merged(13, 6, claude)], [5, 6, 7], "owner"),  # #7 closed by hand
+                 ([merged(12, 5, claude)], [5, 6], "owner"),  # #6's closer #13 is no merged pull request
+                 ([dict(merged(12, 5, claude), state="CLOSED")], [5], "owner"),  # closed, not merged
+                 ([merged(12, 99, claude)], [12], "GPT"),  # the `until` item is the pull request
+                 ([dict(merged(12, 99, claude), state="CLOSED")], [12], "owner"),
+                 ([dict(merged(12, 5, claude), mergeCommit=None)], [5], "owner")]
+        for prs, until, confirm in cases:
+            with self.subTest(prs=[p["body"] for p in prs], until=until):
+                entries, found = janitor.resolution(until, {**issues, 7: closed(7)}, prs, closers)
+                self.assertEqual(found, confirm)
+        entries, _ = janitor.resolution([5, 6], issues, [merged(13, 6), merged(12, 5, sha="f" * 40)], closers)
+        self.assertEqual(entries, [{"pr": 12, "merge": "f" * 40}, {"pr": 13, "merge": SHA}])
+
+    def test_resolution_follows_the_closure_history(self):
+        """Only the closer of an issue's latest close counts: a pull request
+        that names `Closes #5` but did not close it, or an earlier merge before the issue
+        was reopened and closed by hand, is no resolution."""
+        claude, issues = "Claude Sonnet 5.6 (agent:standard), builder job", {5: closed(5)}
+        cases = [
+            # Reopened after #12 merged, then closed by hand: nothing merged closed it now.
+            ([merged(12, 5, claude)], {5: None}, [], "owner"),
+            ([merged(12, 5, claude)], {}, [], "owner"),  # no close on record
+            # #13 says `Closes #5` too, but #12 closed it.
+            ([merged(12, 5, claude), merged(13, 5, GPT_BY)], {5: {"pr": 12}}, [12], "GPT"),
+            ([merged(12, 5, claude), merged(13, 5, GPT_BY)], {5: {"pr": 13}}, [13], "Claude"),
+            # Closed by a commit: the merged pull request whose merge commit it is, else the owner.
+            ([merged(12, 5, claude)], {5: {"commit": SHA}}, [12], "GPT"),
+            ([merged(12, 5, claude)], {5: {"commit": "f" * 40}}, [], "owner"),
+            ([merged(12, 99, claude)], {5: {"pr": 12}}, [12], "GPT"),  # the closer's body need not say so
+            ([dict(merged(12, 5, claude), state="OPEN")], {5: {"pr": 12}}, [], "owner"),
+        ]
+        for prs, closers, numbers, confirm in cases:
+            with self.subTest(closers=closers, prs=[p["number"] for p in prs]):
+                entries, found = janitor.resolution([5], issues, prs, closers)
+                self.assertEqual(([e["pr"] for e in entries], found), (numbers, confirm))
+        # The handshake: reclosed by hand after the earlier merge, so the owner confirms, and
+        # a vendor's ack of the old proposal releases nothing.
+        self.plan(closers={5: None})
+        self.assertEqual(self.records(), [("proposed", {"block": BLOCK_ID, "resolution": [], "confirm": "owner"})])
+        self.plan(proposed(), ack(), others=[closed(5, "2026-12-17T11:30:00Z")], closers={5: None})
+        self.assertFalse(self.released)
+        self.assertEqual([(k, r.get("confirm")) for k, r in self.records()], [("withdrawn", None), ("proposed", "owner")])
+        # An unrelated `Closes #5` changes nothing while #12 is the closer.
+        self.assert_waits(proposed(), prs=[merged(12, 5), merged(13, 5, GPT_BY)])
+        self.plan(proposed(), ack(), prs=[merged(12, 5), merged(13, 5, GPT_BY)])
+        self.assertTrue(self.released)
+
+    def test_missing_merge_commit_round_trips(self):
+        """A merged closer without a merge commit makes an owner proposal with `"merge":null`
+        that the janitor reads back: the next run is quiet, the owner's ack
+        releases, and a vendor proposal with a null merge is refused."""
+        prs = [dict(merged(12, 5), mergeCommit=None)]
+        self.plan(prs=prs)
+        found = self.records()
+        self.assertEqual(found, [("proposed", {"block": BLOCK_ID, "resolution": [{"pr": 12, "merge": None}],
+                                               "confirm": "owner"})])
+        posted = said(self.posts[0], PROPOSED_AT, cid=201)
+        self.plan(posted, prs=prs)
+        self.assertEqual((self.released, self.posts), (False, []))
+        self.assertEqual(self.items[3]["reason"], "#5 closed, confirm the release: design unclear")
+        self.plan(posted, ack(by="owner"), prs=prs)
+        self.assertEqual((self.released, self.posts), (True, []))
+        self.plan(posted, ack(), prs=prs)  # GPT may not answer an owner proposal
+        self.assertFalse(self.released)
+        vendor = {"block": 1, "resolution": [{"pr": 2, "merge": None}], "confirm": "GPT"}
+        self.assertIsNone(janitor.unblock_record("Unblock-proposed: " + json.dumps(vendor)))
+        self.assertIsNone(janitor.unblock_record("Unblock-proposed: " + json.dumps(dict(vendor, resolution=[{"pr": 2, "merge": ""}]))))
+
+    def test_proposal_then_no_release_before_an_ack(self):
+        result = self.plan()
+        self.assertFalse(self.released)
+        self.assertEqual(self.records(), [("proposed", {"block": BLOCK_ID, "resolution": [{"pr": 12, "merge": SHA}],
+                                                         "confirm": "GPT"})])
+        self.assertEqual(result.fixes[-1]["why"], "#5 closed: release proposed, GPT confirms")
+        self.assertIn("\n\nUnblock-proposed: {", self.posts[0])
+        self.assertEqual(self.items, {})  # GPT's builder answers it, not the owner
+        self.assertEqual(result.stall["state"], "running")
+        self.assertEqual(result.blocks[3]["handshake"]["proposal"]["id"], None)
+        # The next run: the proposal is current, no answer yet. Nothing changes, and no second proposal.
+        result = self.assert_waits(proposed())
+        self.assertEqual(result.blocks[3]["handshake"]["proposal"]["id"], 201)
+        # Answers that do not count change nothing either.
+        self.assert_waits(proposed(), unblock("ack", "2026-12-17T11:00:00Z", proposal=201, block=BLOCK_ID))  # malformed
+        self.assert_waits(proposed(), said("Looks fine to me, release it."))
+
+    def test_ack_releases(self):
+        self.plan(proposed(), ack())
+        self.assertTrue(self.released)
+        self.assertEqual(self.posts, [])
+        # The owner may answer any proposal, as `owner`.
+        self.plan(proposed(), ack(by="owner"))
+        self.assertTrue(self.released)
+        # From app_since on the bot writes the answers.
+        app = registry("app", "2026-12-17T09:30:00Z")
+        self.plan(proposed(login="tiling-mac-pipeline[bot]"), ack(login="tiling-mac-pipeline[bot]"), text=app)
+        self.assertTrue(self.released)
+
+    def test_answers_that_do_not_count_are_ignored(self):
+        bot = "tiling-mac-pipeline[bot]"
+        app = registry("app", "2026-12-17T09:30:00Z")
+        cases = {
+            "wrong vendor": (proposed(), ack(by="Claude Opus 5.5, builder job")),
+            "not a vendor": (proposed(), ack(by="builder job")),
+            "non-pipeline login": (proposed(), ack(login="someone")),
+            "bot before app_since": (proposed(), ack(login=bot)),
+            "bot as the owner": (proposed(confirm="owner"), ack(by="owner", login=bot)),
+            "old proposal": (proposed(cid=200), withdrawn(200), proposed(cid=201, at="2026-12-17T10:40:00Z"), ack(200)),
+            "an earlier proposal of the same block": (proposed(cid=200), proposed(cid=201, at="2026-12-17T10:40:00Z"), ack(200)),
+            "other block": (proposed(), ack(block=BLOCK_ID + 1)),
+            "proposal for another block": (proposed(block=BLOCK_ID + 1), ack(block=BLOCK_ID + 1)),
+        }
+        for name, after in cases.items():
+            with self.subTest(name):
+                self.plan(*after, text=app if "bot" in name and name != "bot before app_since" else None)
+                self.assertFalse(self.released)
+        # A new `Block:` record supersedes the block: the old proposal and its ack are void,
+        # and the new block starts from scratch with a proposal of its own.
+        later = said(record("design", [5], reason="still unclear"), "2026-12-17T11:30:00Z", cid=102)
+        self.plan(proposed(), ack(), later)
+        self.assertFalse(self.released)
+        self.assertEqual(self.records()[0][1]["block"], 102)
+
+    def test_reject_and_late_ack(self):
+        result = self.plan(proposed(), reject())
+        self.assertEqual((self.released, self.posts), (False, []))
+        self.assertEqual((self.items[3]["kind"], self.items[3]["reason"]),
+                         ("blocked", f"release rejected by {GPT_BY}: #12 leaves §4 open"))
+        self.assertIsNone(result.blocks[3]["handshake"]["proposal"])
+        # An ack after the reject, or a reject after an ack, releases nothing.
+        self.plan(proposed(), reject(), ack(at="2026-12-17T11:30:00Z"))
+        self.assertEqual((self.released, self.posts, self.items[3]["reason"][:16]), (False, [], "release rejected"))
+        self.plan(proposed(), ack(), reject(at="2026-12-17T11:30:00Z"))
+        self.assertEqual((self.released, self.posts, self.items[3]["reason"][:16]), (False, [], "release rejected"))
+        # A reject by someone who may not answer is ignored.
+        self.assert_waits(proposed(), reject(by="Claude, builder job"))
+
+    def test_no_answer_for_24_hours_is_an_owner_item(self):
+        self.assert_waits(proposed(), now=NOW + timedelta(hours=21))  # 23 h after the proposal
+        self.assert_waits(proposed(), now=NOW + timedelta(hours=22, seconds=-1))  # just before 24 h
+        self.plan(proposed(), now=NOW + timedelta(hours=22))  # exactly 24 h: the owner is asked
+        self.assertEqual(self.items[3]["reason"], "no answer from GPT for 24 h, confirm the release: design unclear")
+        result = self.plan(proposed(), now=NOW + timedelta(hours=22, minutes=1))
+        self.assertEqual((self.released, self.posts), (False, []))
+        self.assertEqual(self.items[3]["reason"], "no answer from GPT for 24 h, confirm the release: design unclear")
+        self.assertEqual(result.stall["state"], "stalled-owner")
+        # The owner may ack it.
+        self.plan(proposed(), ack(by="owner", at="2026-12-18T11:00:00Z"), now=NOW + timedelta(hours=23))
+        self.assertTrue(self.released)
+
+    def test_reopen_withdraws_and_closing_again_proposes(self):
+        reopened = [issue(5, *IMPL)]
+        self.plan(proposed(), others=reopened)
+        self.assertEqual((self.released, self.records()), (False, [("withdrawn", {"proposal": 201, "reason": "#5 reopened"})]))
+        self.assertEqual(self.items, {})  # it waits for #5
+        # Still open: nothing more to say.
+        self.plan(proposed(), withdrawn(), others=reopened)
+        self.assertEqual(self.posts, [])
+        # Closed again: a new proposal.
+        self.plan(proposed(), withdrawn(), others=[closed(5, "2026-12-17T11:00:00Z")])
+        self.assertEqual([r[0] for r in self.records()], ["proposed"])
+
+    def test_ack_after_the_until_item_reopened_releases_nothing(self):
+        self.plan(proposed(), ack(), others=[issue(5, *IMPL)])
+        self.assertFalse(self.released)
+        self.assertEqual(self.records(), [("withdrawn", {"proposal": 201, "reason": "#5 reopened"})])
+        # Reopened and closed again between two runs: the ack is for a proposal that
+        # no longer holds, so withdraw and propose again.
+        self.plan(proposed(), ack(), others=[closed(5, "2026-12-17T11:30:00Z")])
+        self.assertFalse(self.released)
+        self.assertEqual([r[0] for r in self.records()], ["withdrawn", "proposed"])
+        self.assertEqual(self.records()[0][1]["reason"], "the resolution changed")
+
+    def test_changed_resolution_withdraws_and_proposes_again(self):
+        # #5 reopened and closed again by #13: a new closer.
+        prs, again = [merged(12, 5), merged(13, 5, sha="e" * 40)], {5: {"pr": 13}}
+        self.plan(proposed(), ack(), prs=prs, closers=again)
+        self.assertFalse(self.released)
+        self.assertEqual(self.records(), [
+            ("withdrawn", {"proposal": 201, "reason": "the resolution changed"}),
+            ("proposed", {"block": BLOCK_ID, "resolution": [{"pr": 13, "merge": "e" * 40}], "confirm": "GPT"})])
+        # A different merge commit, or another vendor's change, changes it too.
+        self.plan(proposed(), prs=[merged(12, 5, sha="f" * 40)])
+        self.assertEqual([r[0] for r in self.records()], ["withdrawn", "proposed"])
+        self.plan(proposed(), prs=[merged(12, 5), merged(13, 5, GPT_BY)], closers=again)
+        self.assertEqual(self.records()[1][1]["confirm"], "Claude")
+        # After a reject, no new proposal until the resolution changes.
+        self.plan(proposed(), reject())
+        self.assertEqual(self.posts, [])
+        self.plan(proposed(), reject(), prs=prs, closers=again)
+        self.assertEqual([r[0] for r in self.records()], ["proposed"])
+        self.assertNotIn(3, self.items)
+
+    def test_owner_confirms_and_owner_blocks(self):
+        # Mixed vendors: the owner confirms, and is asked at once.
+        mixed = dict(prs=[merged(12, 5), merged(13, 6, GPT_BY)], until=(5, 6), others=[closed(5), closed(6)],
+                     closers={5: {"pr": 12}, 6: {"pr": 13}})
+        self.plan(**mixed)
+        self.assertEqual(self.records()[0][1]["confirm"], "owner")
+        self.assertEqual(self.items[3]["reason"], "#5, #6 closed, confirm the release: design unclear")
+        owner_proposal = proposed([(12, SHA), (13, SHA)], "owner")
+        self.plan(owner_proposal, ack(by=GPT_BY), **mixed)
+        self.assertFalse(self.released)
+        self.plan(owner_proposal, ack(by="owner"), **mixed)
+        self.assertTrue(self.released)
+        # An `owner` block: only the owner's `Unblock-ack:` for it releases it.
+        cases = [(ack(None, by="owner"), True), (ack(None, by="owner", login="someone"), False),
+                 (ack(None, by=GPT_BY), False), (ack(None, BLOCK_ID + 1, by="owner"), False),
+                 (ack(201, by="owner"), False), (said("Unblocked."), False)]
+        for answer, released in cases:
+            with self.subTest(answer=answer["body"]):
+                self.plan(answer, kind="owner")
+                self.assertEqual((self.released, self.posts), (released, []))
+                self.assertEqual(3 in self.items, not released)
+        app = registry("app", "2026-12-17T09:30:00Z")
+        self.plan(ack(None, by="owner", login="tiling-mac-pipeline[bot]"), kind="owner", text=app)
+        self.assertFalse(self.released)
+
+    def test_withdraws_while_dependencies_are_open(self):
+        """An item named in both `Depends on` and `until` reopens while a proposal is
+        current: the proposal is withdrawn, with or without an ack, but
+        nothing is released or proposed until the dependencies close."""
+        reopened = dict(body="Depends on #5", others=[issue(5, *IMPL, "status:ready")])
+        for after in ((proposed(),), (proposed(), ack())):
+            with self.subTest(acked=len(after) == 2):
+                result = self.plan(*after, **reopened)
+                self.assertFalse(self.released)
+                self.assertEqual(self.records(), [("withdrawn", {"proposal": 201, "reason": "#5 reopened"})])
+                self.assertEqual(result.fixes[-1]["why"], "release proposal withdrawn: #5 reopened")
+                self.assertNotIn(3, self.items)
+                self.assertIsNone(result.blocks[3]["handshake"]["proposal"])
+                # Withdrawn and still open: nothing more to say.
+                self.plan(*after, withdrawn(), **reopened)
+                self.assertEqual(self.posts, [])
+        # Another dependency is open and the resolution changed: withdraw, but propose nothing yet.
+        waits = dict(body="Depends on #6", others=[closed(5), issue(6, *IMPL, "status:ready")])
+        self.plan(proposed(), ack(), prs=[merged(12, 5, sha="f" * 40)], **waits)
+        self.assertFalse(self.released)
+        self.assertEqual(self.records(), [("withdrawn", {"proposal": 201, "reason": "the resolution changed"})])
+        # No current proposal while a dependency is open: nothing at all.
+        self.plan(**waits)
+        self.assertEqual((self.released, self.posts), (False, []))
+        # Once it closes, the handshake goes on.
+        self.plan(proposed(), withdrawn(reason="the resolution changed"), body="Depends on #5",
+                  others=[closed(5, "2026-12-17T11:00:00Z")])
+        self.assertEqual([r[0] for r in self.records()], ["proposed"])
+
+    def test_records_are_parsed_strictly(self):
+        good = {"proposal": 201, "block": BLOCK_ID, "by": "GPT"}
+        self.assertEqual(janitor.unblock_record("Unblock-ack: " + json.dumps(good)), ("ack", good))
+        bad = ["Unblock-ack: " + json.dumps(dict(good, extra=1)),
+               "Unblock-ack: " + json.dumps({"proposal": 201, "block": BLOCK_ID}),
+               "Unblock-ack: {\"proposal\":201,\"proposal\":201,\"block\":101,\"by\":\"GPT\"}",
+               "Unblock-ack: " + json.dumps(dict(good, proposal="201")),
+               "Unblock-ack: " + json.dumps(dict(good, block=None)),
+               "Unblock-ack: " + json.dumps(dict(good, by="a\nb")),
+               "Unblock-ack: [1]", "Unblock-ack: {", "Unblock-ack: " + json.dumps(good) + "\nUnblock-ack: " + json.dumps(good),
+               "Unblock-reject: " + json.dumps(dict(good, proposal=None, reason="no")),
+               "Unblock-reject: " + json.dumps(dict(good, reason=" ")),
+               "Unblock-withdrawn: " + json.dumps({"proposal": None, "reason": "x"}),
+               "Unblock-proposed: " + json.dumps({"block": 1, "resolution": [], "confirm": "Codex"}),
+               "Unblock-proposed: " + json.dumps({"block": 1, "resolution": [{"pr": 2}], "confirm": "GPT"}),
+               "Unblock-proposed: " + json.dumps({"block": 1, "resolution": {"pr": 2}, "confirm": "GPT"}),
+               "Unblock-proposed: " + json.dumps({"block": 1, "resolution": [{"pr": True, "merge": SHA}], "confirm": "GPT"}),
+               "Unblock-proposed: " + json.dumps({"block": 1, "resolution": [{"pr": 2, "merge": 3}], "confirm": "GPT"}),
+               "Unblock-acked: " + json.dumps(good), "  Unblock-ack: " + json.dumps(good)]
+        for body in bad:
+            with self.subTest(body=body):
+                self.assertIsNone(janitor.unblock_record(body))
+        self.assertEqual(janitor.vendor("owner"), "owner")
+        self.assertEqual(janitor.vendor("Claude, builder job"), "Claude")
+        self.assertIsNone(janitor.vendor(None))
+
+    def test_json_lists_the_proposal(self):
+        result = self.plan(proposed(at="2026-12-17T09:30:00Z"))
+        janitor.decide(result, {"issues": [], "registry": None}, NOW, lambda: "owner")
+        blocks = json.loads(janitor.as_json(result, False))["blocks"]
+        self.assertEqual(blocks[0]["proposal"], {"id": 201, "confirm": "GPT", "age": 2})
+        rendered = janitor.render(self.plan(), False)
+        self.assertIn("- #3: comment (#5 closed: release proposed, GPT confirms)", rendered)
+
+    def test_handshake_waits_for_open_dependencies_and_needs_the_registry(self):
+        # An open `Depends on` item holds the handshake; the item waits, no owner item.
+        item = with_timeline(issue(3, *IMPL, "status:blocked", body="Depends on #6"), label_event(),
+                             said(record("design", [5]), cid=BLOCK_ID), proposed(), ack())
+        result = janitor.plan({"issues": [PHASE_ISSUE, item, closed(5), issue(6, *IMPL, "status:ready")],
+                               "prs": [merged(12, 5)], "branches": [], "closers": {5: {"pr": 12}},
+                               "registry": janitor.locks["parse_registry"](registry())}, NOW)
+        self.assertEqual([f for f in result.fixes if f["number"] == 3], [])
+        self.assertNotIn(3, {o["number"] for o in result.owner_all})
+        # The proposal still holds, and waits for #6, not for a vendor's answer.
+        self.assertEqual(result.blocks[3]["handshake"]["proposal"]["id"], 201)
+        self.assertFalse(result.blocks[3]["handshake"]["pending"])
+        # Without the registry, or the block comment's id, nothing is proposed: the owner releases it.
+        for snapshot_registry, cid in ((None, BLOCK_ID), (registry(), None)):
+            block = dict(said(record("design", [5]), cid=BLOCK_ID), id=cid)
+            item = with_timeline(issue(3, *IMPL, "status:blocked"), label_event(), block)
+            result = janitor.plan({"issues": [PHASE_ISSUE, item, closed(5)], "prs": [merged(12, 5)], "branches": [],
+                                   "registry": snapshot_registry and janitor.locks["parse_registry"](snapshot_registry)}, NOW)
+            self.assertEqual([f for f in result.fixes if f["number"] == 3], [])
+            # (without the registry no record counts, so the block is unrecorded)
+            self.assertEqual({o["number"]: o for o in result.owner_all}[3]["kind"], "blocked" if cid is None else "unrecorded")
+
+
+class Followups(unittest.TestCase):
+    """docs/pipeline.md, Reading them."""
+
+    def result(self, *issues):
+        ready = issue(2, *IMPL, "status:ready")  # so that the phase isn't finished
+        return janitor.plan({"issues": [PHASE_ISSUE, ready, *issues], "prs": [], "branches": []}, NOW)
+
+    def waiting(self, number, days, state="OPEN", *names):
+        created = (NOW - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return issue(number, "followup", *names, state=state, milestone=None, created=created)
+
+    def items(self, result):
+        return [o["reason"] for o in result.owner_all if o["kind"] == "followups"]
+
+    def test_a_merge_is_reported_after_more_than_24_hours(self):
+        answer = {"pull_requests": [{"number": n} for n in (1, 2, 3)]}
+        ago = lambda **kw: (NOW - timedelta(**kw)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        prs = [{"number": 1, "mergedAt": ago(hours=24)}, {"number": 2, "mergedAt": ago(hours=24, seconds=1)}]
+        done = subprocess.CompletedProcess([], 0, json.dumps(answer), "")
+        with patch.object(janitor.subprocess, "run", return_value=done):
+            lines = janitor.followup_reports(prs, "owner/name", NOW)
+        # #3 is in the command's list but not in the janitor's: its age is unknown, so it is not hidden.
+        self.assertEqual([line.split(":")[0] for line in lines], ["PR #2", "PR #3"])
+        for stdout in ("not json", "{}"):
+            with patch.object(janitor.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout, "")):
+                self.assertTrue(janitor.followup_reports(prs, "owner/name", NOW)[0].startswith("follow-ups check failed: "))
+
+    def test_the_oldest_decides_at_14_days(self):
+        one = "1 follow-ups issue without an answer, oldest #7"
+        for days, expected in ((13, []), (14, [one]), (15, [one])):
+            with self.subTest(days=days):
+                self.assertEqual(self.items(self.result(self.waiting(7, days))), expected)
+        self.assertEqual(self.items(self.result(self.waiting(7, 40, "CLOSED"), self.waiting(8, 13))), [])
+        # The oldest is by age, not by number; another owner item for it hides nothing.
+        result = self.result(self.waiting(9, 2), self.waiting(8, 20, "OPEN", "question"))
+        self.assertEqual(self.items(result), ["2 follow-ups issues without an answer, oldest #8"])
+
+    def test_the_digest_does_not_change_with_the_number(self):
+        one = self.result(self.waiting(7, 15))
+        two = self.result(self.waiting(7, 15), self.waiting(8, 1))
+        self.assertEqual(janitor.digest(one.owner_all), ["followups"])
+        self.assertEqual(janitor.digest(two.owner_all), ["followups"])
+
+    def test_the_notify_line_keeps_the_oldest_number(self):
+        items = [{"number": None, "kind": "followups", "reason": "12 follow-ups issues without an answer, oldest #4812"}]
+        self.assertIn("oldest #4812", janitor.notify_line("o", 4, "running", items))
+
+    def test_it_does_not_hide_a_stall_without_a_cause(self):
+        # An item claimed but idle, with its pull request open and not up for review:
+        # nothing to do, and no rule names why.
+        quiet = issue(3, *IMPL, "status:in-progress", created="2026-12-01T00:00:00Z")
+        claim = pr(5, head="issue-3-x", body="Implemented-by: Claude\nCloses #3")
+        result = janitor.plan({"issues": [PHASE_ISSUE, quiet, self.waiting(7, 15)], "prs": [
+            dict(claim, labels=[{"name": "review:other"}])], "branches": []}, NOW)
+        self.assertEqual(result.stall["state"], "stalled-unknown")
+        self.assertEqual(sorted(o["kind"] for o in result.owner_all), ["followups", "stalled-unknown"])
+
+
+class Loading(unittest.TestCase):
+    def test_bulk_pr_query_preserves_history_without_nested_commits(self):
+        with patch.object(janitor, "gh", return_value="[]") as gh:
+            janitor.load()
+        args, = [call.args for call in gh.call_args_list if call.args[:2] == ("pr", "list")]
+        self.assertEqual(args[args.index("--state") + 1], "all")
+        self.assertEqual(args[args.index("--limit") + 1], "1000")
+        fields = args[args.index("--json") + 1].split(",")
+        self.assertNotIn("commits", fields)  # commits → authors exceeds GitHub's node limit
+        self.assertIn("comments", fields)  # reviewer availability
+        self.assertTrue({"mergeCommit", "closedAt"} <= set(fields))  # the release handshake
+
+    def test_closers_come_from_the_latest_close(self):
+        """Only closed `until` issues of `design` blocks are asked for; the closer of the
+        latest close is a pull request of this repository, a commit, or nothing."""
+        def answer(*closer, repository="owner/name"):
+            nodes = [{"closer": c} for c in closer]
+            return {"data": {"repository": {"nameWithOwner": repository, "issue": {"timelineItems": {"nodes": nodes}}}}}
+        here = {"__typename": "PullRequest", "number": 12, "repository": {"nameWithOwner": "owner/name"}}
+        cases = [(answer(here), {"pr": 12}),
+                 (answer(dict(here, repository={"nameWithOwner": "other/repo"})), None),  # another repository's #12
+                 (answer({"__typename": "Commit", "oid": SHA}), {"commit": SHA}),
+                 (answer(None), None), (answer(), None),
+                 (answer({"__typename": "ProjectV2Item"}), None)]
+        for data, closer in cases:
+            with self.subTest(data=data):
+                self.assertEqual(janitor.closer_of(data), closer)
+        design = with_timeline(issue(3, *IMPL, "status:blocked"), label_event(),
+                               said(record("design", [5, 6, 7, 12]), cid=BLOCK_ID))
+        owner = with_timeline(issue(4, *IMPL, "status:blocked"), label_event(), said(record("owner")))
+        snapshot = {"issues": [design, owner, closed(5), issue(6, *IMPL), closed(7)],
+                    "registry": janitor.locks["parse_registry"](registry())}
+        with patch.object(janitor, "gh", return_value=json.dumps(answer(here))) as gh:
+            self.assertEqual(janitor.load_closers(snapshot), {5: {"pr": 12}, 7: {"pr": 12}})
+        asked = [c.args[c.args.index("-F", 5) + 1] for c in gh.call_args_list]
+        self.assertEqual(asked, ["number=5", "number=7"])  # #6 is open, #12 no issue
+        self.assertEqual(gh.call_args_list[0].args[:6], ("api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}"))
+
+
+lease_tests = runpy.run_path(str(HERE / "test-pipeline-lock"))
+# What ci/pipeline-followups reads, from followups.json (default: nothing).
+FOLLOWUPS_GH = r'''
+ROOT = "repos/" + os.environ.get("GH_REPO", "owner/name")
+_url = args[1].split("?")[0] if args[:1] == ["api"] else ""
+if _url in (ROOT, ROOT + "/git/ref/heads/dev", ROOT + "/pulls", ROOT + "/issues",
+            ROOT + "/issues/comments", ROOT + "/contents/pipeline/registry.toml") and "ref=dev" not in args[1]:
+    data = os.environ["FAKE_GH_DATA"]
+    with open(os.path.join(data, "followups-calls"), "a") as log:
+        log.write(args[1] + "\n")
+    path = os.path.join(data, "followups.json")
+    state = json.load(open(path)) if os.path.exists(path) else {}
+    if os.environ.get("FAKE_FOLLOWUPS_FAIL"):
+        sys.exit("HTTP 502: Bad Gateway")
+    if _url == ROOT:
+        print(json.dumps({"owner": {"login": "owner"}}))
+    elif _url.endswith("/heads/dev"):
+        print(json.dumps({"object": {"sha": "d" * 40}}))
+    elif _url.endswith("/registry.toml"):
+        import base64
+        text = 'owner = "owner"\nidentity = "owner"\n[app]\nid = 0\ninstallation = 0\nbot = "b[bot]"\n'
+        print(json.dumps({"content": base64.b64encode(text.encode()).decode()}))
+    else:
+        key = {"/pulls": "pulls", "/issues": "issues", "/issues/comments": "comments"}[_url[len(ROOT):]]
+        print(json.dumps([state.get(key, [])]))
+    sys.exit(0)
+'''
+FAKE_GH = lease_tests["GH"].replace("args = sys.argv[1:]\n", "args = sys.argv[1:]\n" + FOLLOWUPS_GH, 1) + r'''
+import json, os, sys
+data = os.environ["FAKE_GH_DATA"]
+args = sys.argv[1:]
+loads = os.path.join(data, "loads")
+
+
+def source(name):
+    """`name`, or from the second full load on `<name>-2.json` if the test has one:
+    evidence that changes between the janitor's plan and its writes."""
+    second = os.path.join(data, name.replace(".json", "-2.json"))
+    if os.path.exists(loads) and int(open(loads).read()) >= 2 and os.path.exists(second):
+        return second
+    return os.path.join(data, name)
+
+
+# Keep lease traffic and pre-write reads distinct from the original audit
+# of the full snapshot and resulting edits.
+if args[1] == "view" or "--label" in args and args[1] == "list":
+    items = json.load(open(os.path.join(data, args[0] + "s.json")))
+    if args[1] == "view":
+        item = next(i for i in items if i["number"] == int(args[2]))
+        if os.environ.get("CHANGED"):
+            item["labels"].append({"name": "new"})
+        print(json.dumps(item))
+    else:
+        print(json.dumps([i for i in items if {"name": "pipeline:status"} in i["labels"]]))
+    sys.exit(0)
+with open(os.path.join(data, "calls"), "a") as log:
+    log.write(json.dumps({"args": args, "repo": os.environ.get("GH_REPO")}) + "\n")
+if args[:2] == ["issue", "list"]:
+    count = int(open(loads).read()) + 1 if os.path.exists(loads) else 1
+    open(loads, "w").write(str(count))
+    if os.environ.get("HOLD"):
+        import time, pathlib
+        hold = pathlib.Path(data) / "hold"
+        hold.touch()
+        deadline = time.monotonic() + 15
+        while hold.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+    print(open(source("issues.json")).read())
+elif args[:2] == ["pr", "list"]:
+    fields = args[args.index("--json") + 1].split(",")
+    if "commits" in fields:
+        sys.stderr.write("GraphQL: authors connection exceeds 500,000 nodes\n")
+        sys.exit(1)
+    prs = json.load(open(source("prs.json")))
+    print(json.dumps([{k: v for k, v in pr.items() if k in fields} for pr in prs]))
+elif args[0] == "api" and "--slurp" in args:
+    endpoint = next(a for a in args if a.endswith(("/events", "/commits", "/timeline")))
+    if "--paginate" not in args:
+        sys.exit("expected pagination")
+    if endpoint.endswith("/commits") and os.environ.get("FAKE_GH_COMMITS_FAIL"):
+        sys.exit("HTTP 403")
+    suffix = "-timeline.json" if endpoint.endswith("/timeline") else ".json"
+    print(open(source(endpoint.split("/")[-2] + suffix)).read())
+elif args[:2] == ["api", "graphql"]:
+    # The closer of an issue's latest close (closers.json: number -> closer or null).
+    fields = dict(a.split("=", 1) for a in args if "=" in a and not a.startswith("query="))
+    if (fields.get("owner"), fields.get("repo")) != ("{owner}", "{repo}"):
+        sys.exit("expected the {owner} and {repo} placeholders")
+    closers = json.load(open(source("closers.json"))) if os.path.exists(source("closers.json")) else {}
+    number = fields["number"]
+    nodes = [{"closer": closers[number]}] if number in closers else []
+    print(json.dumps({"data": {"repository": {"nameWithOwner": "owner/name", "issue": {"timelineItems": {"nodes": nodes}}}}}))
+elif args[0] == "api":
+    print("\n".join(json.load(open(os.path.join(data, "branches.json")))))
+elif args[:2] == ["issue", "create"]:
+    print("https://github.com/owner/name/issues/50")
+elif args[:2] == ["issue", "pin"]:
+    if os.environ.get("FAKE_GH_PIN_FAIL"):
+        sys.stderr.write("pinned issues limit reached\n"); sys.exit(1)
+elif args[1:2] in (["edit"], ["comment"]) or args[:2] == ["label", "create"]:
+    if os.environ.get("FAKE_GH_FAIL"):
+        sys.stderr.write("HTTP 403\n"); sys.exit(1)
+else:
+    sys.stderr.write("unexpected gh call\n"); sys.exit(2)
+'''
+
+
+class EndToEnd(unittest.TestCase):
+    """Runs the real ci/janitor command with a fake `gh` first on PATH."""
+
+    @classmethod
+    def setUpClass(cls):
+        """The janitor and what it loads from beside itself, takes not pausing."""
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.scripts = Path(directory.name)
+        lease_tests["private_copy"](cls.scripts, "janitor", "pipeline-install", "pipeline-followups",
+                                    "merge-reviewed", "pipeline-token")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "bin").mkdir()
+        gh = root / "bin" / "gh"
+        gh.write_text(FAKE_GH)
+        gh.chmod(0o755)
+        self.issues = [PHASE_ISSUE, issue(2, *IMPL, "status:in-progress", state="CLOSED"),
+                       issue(3, *IMPL, "status:blocked", body="Depends on #2", comments=[dep_block(2)]),
+                       issue(4, *IMPL, "status:ready", body="Depends on #3"),
+                       issue(6, *IMPL, "status:blocked", body="Depends on #2",
+                             comments=[comment("Blocked on dependency #2 and missing credentials")]),
+                       issue(7, *IMPL, "status:ready", "status:blocked", body="Depends on #42", milestone={"title": "Phase 1"}),
+                       issue(10, "plan:implementation", "status:ready", "status:blocked", body="Depends on #42", milestone=None),
+                       issue(11, *IMPL, "status:in-progress", body="Depends on #4", created="2026-12-01T00:00:00Z",
+                             comments=[comment("Claimed by builder", at="2026-12-10T00:00:00Z")])]
+        self.prs = [pr(5, "review:needed", state="MERGED", head="old"),
+                    pr(8, draft=True, body="", head="draft"), pr(9, "review:needed", base="release", head="feature")]
+        self.root = root
+        self.write(self.issues, self.prs)
+        api, self.git = lease_tests["serve"](self)
+        base = {k: v for k, v in os.environ.items() if k not in ("PIPELINE_HOST", "CODEX_HOME", "TEST_REGISTRY")}
+        self.env = dict(base, HOME=str(root / "home"), TEST_API=api, PATH=f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}", FAKE_GH_DATA=str(root))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, issues, prs, branches=("main", "dev", "old", "draft", "feature")):
+        for name, value in (("issues", issues), ("prs", prs), ("branches", list(branches))):
+            (self.root / f"{name}.json").write_text(json.dumps(value))
+
+    def janitor(self, *args, env=None):
+        return subprocess.run([sys.executable, str(self.scripts / "janitor"), "--repo", "owner/name", "--now", "2026-12-17T12:00:00Z", *args],
+                              env=env or self.env, capture_output=True, text=True)
+
+    def calls(self):
+        path = self.root / "calls"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    LATER = "2027-01-10T12:00:00Z"  # after the day ci/pipeline-followups starts at
+
+    def followups(self, merged=(), issues=(), at=LATER):
+        """Pull requests merged `hours` before `at` with an open finding, and follow-up
+        issues `days` old as (number, days, state)."""
+        later = janitor.parse_time(at)
+        stamp = lambda ago: (later - ago).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pulls, comments, listed = [], [], list(self.issues)
+        prs = []
+        for number, hours in merged:
+            at = stamp(timedelta(hours=hours))
+            pulls.append({"number": number, "state": "closed", "merged_at": at, "base": {"ref": "dev"},
+                          "created_at": stamp(timedelta(days=10)), "merge_commit_sha": f"{number:040x}"})
+            record = {"head": "a" * 40, "base": "b" * 40, "ci": "pass", "summary": "s",
+                      "ci_runs": [{"result": "pass", "failures": []}],
+                      "findings": [{"severity": "non-blocking", "file": "f", "line": 1, "problem": "p", "fix": "f"}]}
+            comments.append({"id": number * 10, "body": "Review-by: GPT m\nPipeline-review: " + json.dumps(record),
+                             "user": {"login": "owner"}, "created_at": at, "html_url": f"https://x/{number}",
+                             "issue_url": f"https://api.github.test/repos/owner/name/issues/{number}"})
+            prs.append(dict(pr(number, state="MERGED", head="old"), mergedAt=at))
+        for number, days, state in issues:
+            listed.append(issue(number, "followup", state=state, milestone=None, created=stamp(timedelta(days=days))))
+        (self.root / "followups.json").write_text(json.dumps({"pulls": pulls, "comments": comments, "issues": []}))
+        self.write(listed, self.prs + prs)
+
+    def later(self, *args, **options):
+        done = self.janitor("--now", self.LATER, "--json", *args, **options)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def followup_items(self, out):
+        return [o for o in out["stall"]["owner_items"] if o["kind"] == "followups"]
+
+    def test_unanswered_merges_are_reported_after_24_hours(self):
+        self.followups(merged=[(101, 25), (102, 23)])
+        lines = [line for line in self.later()["reports"] if "pipeline-followups" in line]
+        self.assertEqual(lines, ["PR #101: merged 2027-01-09 11:00 UTC, review findings unanswered for more "
+                                 "than 24 h (ci/pipeline-followups)"])
+        calls = (self.root / "followups-calls").read_text().splitlines()
+        self.assertEqual(len(calls), 6)  # listings, none per pull request
+
+    def test_one_owner_item_for_all_follow_up_issues_after_14_days(self):
+        self.followups(issues=[(60, 15, "OPEN"), (61, 3, "OPEN"), (62, 1, "OPEN"), (63, 40, "CLOSED")])
+        out = self.later()
+        self.assertEqual(self.followup_items(out), [{"number": None, "kind": "followups",
+                         "reason": "3 follow-ups issues without an answer, oldest #60"}])
+        self.followups(issues=[(60, 13, "OPEN"), (61, 3, "OPEN"), (62, 1, "OPEN"), (63, 40, "CLOSED")])
+        self.assertEqual(self.followup_items(self.later()), [])
+
+    def test_the_follow_ups_item_notifies_once(self):
+        # The janitor's own default --now, which the leases it takes don't look stale against.
+        now = "2026-12-17T12:00:00Z"
+        self.issues, self.prs = [PHASE_ISSUE, issue(2, *IMPL, "status:ready")], []  # nothing else waits
+
+        def run(*issues, status=None):
+            self.followups(issues=issues, at=now)
+            if status:
+                items = json.loads((self.root / "issues.json").read_text())
+                (self.root / "issues.json").write_text(json.dumps(items + [status]))
+            done = self.janitor("--apply", "--json")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
+        def written(verb):
+            return [c["args"][-1] for c in self.calls() if c["args"][:2] == ["issue", verb] and "--body" in c["args"]]
+
+        first = run((60, 15, "OPEN"), (61, 3, "OPEN"))
+        self.assertIn("2 follow-ups issues without an answer, oldest #60", first["notify"])
+        self.assertEqual(written("comment"), [first["notify"]])
+        body = written("edit")[-1]
+        self.assertIn("- [ ] (followups) 2 follow-ups issues without an answer, oldest #60", body)
+        # Another follow-ups issue is nothing new for the owner: the digest is the same.
+        second = run((60, 15, "OPEN"), (61, 3, "OPEN"), (62, 1, "OPEN"),
+                     status=dict(issue(50, "pipeline:status", milestone=None), body=body))
+        self.assertIsNone(second["notify"], second)
+        self.assertEqual(len(written("comment")), 1)
+        self.assertEqual(self.followup_items(second)[0]["reason"], "3 follow-ups issues without an answer, oldest #60")
+
+    def test_without_the_command_the_check_is_skipped_and_the_rest_done(self):
+        self.followups(merged=[(101, 25)], issues=[(60, 15, "OPEN")])
+        private = self.root / "extracted"
+        private.mkdir()
+        for name in ("janitor", "pipeline-lock"):
+            (private / name).write_text((HERE / name).read_text())
+        done = subprocess.run([sys.executable, str(private / "janitor"), "--repo", "owner/name", "--now", self.LATER,
+                               "--json"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = json.loads(done.stdout)
+        self.assertIn("follow-ups check skipped: ci/pipeline-followups is not beside the janitor", out["reports"])
+        self.assertEqual(len(self.followup_items(out)), 1)
+        self.assertTrue(out["fixes"])
+        self.assertFalse((self.root / "followups-calls").exists())
+
+    def test_a_failed_follow_ups_check_is_reported_and_the_rest_done(self):
+        self.followups(merged=[(101, 25)])
+        out = self.later(env=dict(self.env, FAKE_FOLLOWUPS_FAIL="1"))
+        failed = [line for line in out["reports"] if line.startswith("follow-ups check failed: ")]
+        self.assertEqual(len(failed), 1, out["reports"])
+        self.assertIn("HTTP 502", failed[0])
+        self.assertTrue(out["fixes"])
+
+    def test_concurrent_apply(self):
+        hold = self.root / "hold"
+        with subprocess.Popen([sys.executable, str(self.scripts / "janitor"), "--repo", "owner/name", "--apply"],
+                              env=dict(self.env, HOLD="1"), text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first:
+            try:
+                deadline = time.monotonic() + 8
+                while not hold.exists() and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue(hold.exists())
+                before = self.calls(), len(self.git.commits)
+                start = time.monotonic()
+                second = self.janitor("--apply", "--wait", "1")
+                self.assertEqual(second.returncode, 4, second.stderr)
+                self.assertGreaterEqual(time.monotonic() - start, 1)
+                self.assertEqual((self.calls(), len(self.git.commits)), before)
+            finally:
+                hold.unlink(missing_ok=True)
+                output, err = first.communicate(timeout=45)
+            self.assertEqual(first.returncode, 0, err)
+        records = lease_tests["Records"](self.git)
+        self.assertEqual(records.current("locks/janitor")[1]["state"], "released")
+
+    def test_paused_and_changed_labels(self):
+        self.write([*self.issues, issue(50, "pipeline:status", "pipeline:paused")], self.prs)
+        self.assertIn("paused", self.janitor("--apply").stdout)
+        self.assertFalse(self.calls())
+        self.assertFalse(self.git.commits)
+        self.write(self.issues, self.prs)
+        done = self.janitor("--apply", env=dict(self.env, CHANGED="1"))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("labels changed", done.stderr)
+        self.assertFalse(any(c["args"][1] == "edit" for c in self.calls()))
+
+    def test_runs_drift_and_unreadable_usage(self):
+        root = self.root
+        records = lease_tests["Records"](self.git)
+        for at, summary in (("2026-12-16T10:00:00Z", "usage unknown: stale"), ("2026-12-17T11:45:00Z", "usage unknown: stale")):
+            old = records.current("runs/reviewer/gpt/Mac")[0]
+            records.append("runs/reviewer/gpt/Mac", old, dict(ran("reviewer", "gpt", "other", at, "usage gate"), summary=summary))
+        # A checkout whose origin/dev holds the registry and launchers ci/pipeline-install reads.
+        repo = root / "repo"
+        launchers = repo / "pipeline" / "launchers"
+        for vendor, job in (("claude", "builder"), ("codex", "reviewer")):
+            (launchers / vendor).mkdir(parents=True)
+            (launchers / vendor / f"{job}.md").write_text(f"{job}\n")
+        (repo / "pipeline" / "registry.toml").write_text(SCHEDULE_TOML)
+        (repo / "ci").mkdir()
+        (repo / "ci" / "pipeline-run").write_text("run\n")
+        for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"],
+                        ["update-ref", "refs/remotes/origin/dev", "HEAD"]):
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *command],
+                           check=True, capture_output=True)
+
+        def report(*args, **env):
+            done = subprocess.run([sys.executable, str(self.scripts / "janitor"), "--repo", "owner/name", "--now",
+                                   "2026-12-17T12:00:00Z", "--json", *args], cwd=repo, capture_output=True,
+                                  text=True, env=dict(self.env, TEST_REGISTRY=SCHEDULE_TOML, **env))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
+        self.git.requests.clear()
+        out = report()
+        # The latest records in one query, the usage history of the GPT reviewer in another.
+        self.assertEqual([method for method, _ in self.git.requests], ["GET", "QUERY", "GET", "QUERY"])
+        self.assertIn("launcher drift not checked: no --host or PIPELINE_HOST", out["reports"])
+        self.assertIn("reviewer/gpt on mac ran as `other`, the registry says `gpt-x`", out["reports"])
+        self.assertIn("missed: builder/claude on mac (cron `0 * * * *`), no run record", out["reports"])
+        self.assertIn("usage of gpt cannot be read", [o["reason"] for o in out["stall"]["owner_items"]])
+        drift = [line for line in report(PIPELINE_HOST="Mac")["reports"] if "drift" in line]
+        self.assertEqual(len(drift), 5, drift)
+        self.assertIn("tiling-mac-pipeline-run: missing", drift[0])
+        self.assertIn("io.tiling-mac.janitor.plist: missing", drift[1])
+        self.assertIn("tiling-mac-builder/SKILL.md: missing", drift[2])
+        self.assertIn("tiling-mac-builder has no schedule", drift[3])
+        self.assertIn('"TilingMac GPT reviewer" is missing', drift[4])
+        # A run that spanned its slots and has just ended is not missed; it is judged by its end.
+        long_run = dict(ran("builder", "claude", "opus", "2026-12-17T08:09:40Z"), ended="2026-12-17T11:55:00Z")
+        records.append("runs/builder/claude/Mac", None, long_run)
+        self.assertEqual([line for line in report()["reports"] if line.startswith("missed: builder/claude")], [])
+        # --apply holds the janitor lease: only the timer's own lease stands for a running scheduled janitor.
+        old = records.current("runs/janitor/script/Mac")[0]
+        records.append("runs/janitor/script/Mac", old, ran("janitor", "script", "script", "2026-12-17T08:00:00Z"))
+        missed = "missed: janitor/script on mac (cron `55 * * * *`), last run 2026-12-17 08:00 UTC"
+        nested = dict(PIPELINE_JOB="builder", PIPELINE_VENDOR="claude", PIPELINE_HOST="Mac")
+        self.assertIn(missed, report("--apply", **nested)["reports"])
+        timer = dict(PIPELINE_VENDOR="script", PIPELINE_HOST="Mac")
+        self.assertNotIn(missed, report("--apply", **timer)["reports"])
+        unknown = report("--host", "elsewhere")["reports"]
+        self.assertIn("launcher drift not checked: pipeline-install: the registry has no runs for host 'elsewhere'", unknown)
+
+        # As the job runs it: the janitor extracted into a private directory takes the installer from origin/dev.
+        private = root / "private"
+        private.mkdir()
+        for name in ("janitor", "pipeline-lock"):
+            (private / name).write_text((HERE / name).read_text())
+
+        def extracted():
+            done = subprocess.run([sys.executable, str(private / "janitor"), "--repo", "owner/name", "--json",
+                                   "--host", "mac"], cwd=repo, capture_output=True, text=True,
+                                  env=dict(self.env, TEST_REGISTRY=SCHEDULE_TOML))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return [line for line in json.loads(done.stdout)["reports"] if "drift" in line]
+
+        self.assertEqual(extracted(), ["launcher drift not checked: ci/pipeline-install is not on origin/dev"])
+        (repo / "ci" / "pipeline-install").write_text((HERE / "pipeline-install").read_text())
+        for command in (["add", "."], ["commit", "-qm", "y"], ["update-ref", "refs/remotes/origin/dev", "HEAD"]):
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *command],
+                           check=True, capture_output=True)
+        self.assertEqual(len(extracted()), 5)
+
+    def test_paused_runs_and_local_time(self):
+        records = lease_tests["Records"](self.git)
+        for job, vendor, model, ended in (("builder", "claude", "opus", "2026-12-14T08:00:00Z"),
+                                          ("reviewer", "gpt", "gpt-x", "2026-12-14T07:45:00Z"),
+                                          # 07:30 in Berlin in December is 06:30 UTC.
+                                          ("direction", "claude", "opus", "2026-12-17T06:37:00Z")):
+            records.append(f"runs/{job}/{vendor}/Mac", None, ran(job, vendor, model, ended))
+        issues = [PHASE_ISSUE, issue(2, *IMPL, "status:ready")]
+        prs, branches = [pr(12, "review:needed", head="issue-99-x")], ("main", "dev", "issue-99-x")
+        env = dict(self.env, TEST_REGISTRY=PAUSED_TOML)
+
+        def apply(now, *status):
+            self.write([*issues, *status], prs, branches)
+            (self.root / "calls").unlink(missing_ok=True)
+            done = self.janitor("--apply", "--json", "--now", now, env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            calls = [c["args"] for c in self.calls()]
+            body = next(a[4] for a in calls if a[:2] == ["issue", "edit"] and a[2] == "50")
+            comments = [a[4] for a in calls if a[:2] == ["issue", "comment"]]
+            return json.loads(done.stdout), body, comments, issue(50, "pipeline:status", body=body, milestone=None)
+
+        def kinds(report):
+            return [(o["kind"], o["reason"]) for o in report["stall"]["owner_items"]]
+
+        report, body, comments, status = apply("2026-12-17T12:00:00Z")
+        self.assertIn(f"| reviewer | gpt | Mac | 2026-12-14T07:45:00Z | {PAUSED_CELL} |", body)
+        self.assertEqual((kinds(report), comments), ([], []))
+        # The job beside it did miss its slot, and only it is missed.
+        self.assertEqual([line for line in report["reports"] if line.startswith("missed:")],
+                         ["missed: builder/claude on mac (cron `0 * * * *`), last run 2026-12-14 08:00 UTC"])
+        self.assertIn("| builder | claude | Mac | 2026-12-14T08:00:00Z | done, missed |", body)
+
+        # After `until`, and after the direction check's next local slot (but before 07:30 UTC).
+        report, body, comments, status = apply("2026-12-18T06:45:00Z", status)
+        self.assertEqual([reason for kind, reason in kinds(report) if kind == "pause-ended"], [ENDED])
+        self.assertIn(("reviewer-unavailable", UNAVAILABLE), kinds(report))
+        self.assertEqual(len(comments), 1)
+        self.assertIn("reviewer/gpt on mac", report["notify"])
+        self.assertIn(f"- [ ] (pause-ended) {ENDED}", body)
+        self.assertIn(PAUSED_CELL, body)
+        self.assertEqual([line for line in report["reports"] if "reviewer" in line or "direction" in line], [])
+
+        report, body, comments, status = apply("2026-12-18T07:45:00Z", status)
+        self.assertEqual((report["notify"], comments), (None, []))
+        self.assertIn(("pause-ended", ENDED), kinds(report))
+        self.assertEqual([line for line in report["reports"] if "direction" in line], [])
+
+    def test_jobs_and_old_beats(self):
+        records = lease_tests["Records"](self.git)
+        records.append("runs/job/gpt/linux", None, dict(job="job", vendor="gpt", host="linux",
+                       ended="2026-12-17T11:00:00Z", outcome="done"))
+        records.append("runs/reviewer/gpt/Mac", None, ran("reviewer", "gpt", "gpt-x", outcome="error"))
+        self.write(self.issues, [*self.prs, pr(12, "review:needed"),
+                                 pr(13, "review:needed", body="**Implemented-by:** GPT gpt-x")])
+        for state in ("held", "released"):
+            records.append("locks/" + state, None, dict(state=state, beat="2026-12-17T08:00:00Z", run="abc"))
+        done = self.janitor("--apply")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("lock `held` has had no heartbeat", done.stdout)
+        self.assertNotIn("lock `released`", done.stdout)
+        body = self.calls()[-1]["args"][-1]
+        self.assertIn("- [ ] (reviewer-unavailable) reviewer gpt unavailable, and pull requests wait for it", body)
+        self.assertIn("#13 (needs-human) not reviewable without one plain `Implemented-by: <vendor>` line: "
+                      "0 `Implemented-by:` lines, not one", body)
+        self.assertIn("## Jobs", body)
+        self.assertIn("| job | gpt | linux | 2026-12-17T11:00:00Z | done |", body)
+
+    def test_dry_run_reports_and_changes_nothing(self):
+        self.addCleanup(lambda: self.assertFalse(self.git.commits))
+        done = self.janitor()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("# Janitor report (dry run)", done.stdout)
+        self.assertIn("## Would fix (4)", done.stdout)
+        self.assertIn("- #3: −status:blocked +status:ready (dependencies #2 closed)", done.stdout)
+        self.assertIn("- #4: −status:ready +status:blocked (status:ready but #3 still open, with a comment)", done.stdout)
+        self.assertIn("branch `old` has only merged pull requests (#5)", done.stdout)
+        # Reported, never changed: a mixed-reason block, an item in another
+        # milestone, a draft without metadata, a PR into an arbitrary base.
+        for line in ("- #6: blocked, all dependencies closed, but no janitor dependency-block comment",
+                     "- #7: has 2 status labels (status:blocked, status:ready)",
+                     "- #7: depends on #42, which is not an issue in this repository",
+                     "- PR #8: open pull request into dev has 0 `review:` labels",
+                     "- PR #8: has no `Implemented-by:` line",
+                     "- PR #9: targets release from feature; pull requests go into dev",
+                     # A missing milestone hides no other report; a stale claim
+                     # is reported even with an open dependency.
+                     "- #10: has 0 `agent:` labels",
+                     "- #10: open plan item has no milestone",
+                     "- #10: has 2 status labels (status:blocked, status:ready)",
+                     "- #10: depends on #42, which is not an issue in this repository",
+                     "- #11: claimed, but #4 still open: should the claimant wait?",
+                     "- #11: claimed, but no open pull request and last activity 2026-12-10 00:00 UTC: is the claim stale?"):
+            self.assertIn(line, done.stdout)
+        calls = self.calls()
+        self.assertEqual([c["args"][:2] for c in calls], [["issue", "list"], ["pr", "list"], ["api", "--paginate"]])
+        self.assertTrue(all(c["repo"] == "owner/name" for c in calls))
+
+    def test_commit_activity_on_second_page_keeps_claim_running(self):
+        stale = issue(2, *IMPL, "status:in-progress", created="2026-12-10T00:00:00Z")
+        active = pr(8, "review:owner", head="issue-2-work")
+        merged = pr(9, state="MERGED", body="Closes #2")
+        self.write([PHASE_ISSUE, stale], [active, merged, pr(10, "review:owner")], ("main", "dev"))
+        pages = [[{"commit": {"committer": {"date": date}}}]
+                 for date in ("2026-12-10T00:00:00Z", "2026-12-17T11:00:00Z")]
+        (self.root / "8.json").write_text(json.dumps(pages))
+        done = self.janitor("--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["stall"]["state"], "running")
+        self.assertEqual([a for c in self.calls() for a in c["args"] if a.endswith("/commits")],
+                         ["repos/{owner}/{repo}/pulls/8/commits"])
+
+    def test_commit_query_failure_stops_before_repairs(self):
+        linked = pr(12, "review:owner", body="Closes #11")
+        self.write(self.issues, [linked])
+        done = self.janitor("--apply", env=dict(self.env, FAKE_GH_COMMITS_FAIL="1"))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("/pulls/12/commits failed: HTTP 403", done.stderr)
+        self.assertFalse(any(c["args"][1] in ("edit", "comment", "create") for c in self.calls()))
+
+    def test_initial_dependency_block(self):
+        self.write([PHASE_ISSUE, dict(issue(2, *IMPL, state="CLOSED"), closedAt="2026-12-17T11:00:00Z"),
+                    issue(3, *IMPL, "status:blocked", body="Depends on #2"),
+                    issue(4, *IMPL, "status:blocked", body="Depends on #2")], [])
+        labels = initial_labels()
+        (self.root / "3.json").write_text(json.dumps([labels]))
+        # A later manual re-block on another page must survive.
+        (self.root / "4.json").write_text(json.dumps([labels, [dict(labels[1], event="unlabeled"), labels[1]]]))
+        dry = self.janitor()
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("#3: −status:blocked +status:ready", dry.stdout)
+        self.assertIn("#4: blocked, all dependencies closed", dry.stdout)
+        self.assertFalse(any(c["args"][1] == "edit" for c in self.calls()))
+        applied = self.janitor("--apply")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        edits = [c["args"] for c in self.calls() if c["args"][1] == "edit" and "--body" not in c["args"]]
+        self.assertEqual(edits, [["issue", "edit", "3", "--add-label", "status:ready", "--remove-label", "status:blocked"]])
+
+    def test_block_records(self):
+        """One blocked item of each kind, all with closed `Depends on` items: only the
+        dependency blocks are released, and the unrecorded ones are listed once."""
+        def blocked(number, *events):
+            item = with_timeline(issue(number, *IMPL, "status:blocked", body="Depends on #2"), *events)
+            timeline = item.pop("timeline")
+            # The history comes in pages; the record is on the second.
+            (self.root / f"{number}-timeline.json").write_text(json.dumps([timeline[:1], timeline[1:]]))
+            return item
+
+        issues = [PHASE_ISSUE, issue(2, *IMPL, state="CLOSED"),
+                  blocked(3, label_event(), said(record("dependency", [2]))),
+                  blocked(4, label_event(), said("Stopped, see below.\n\n" + record("design", [9]))),
+                  blocked(5, label_event(), said(record("owner"))),
+                  blocked(6, label_event(), said("Blocked: waits for #2")),
+                  blocked(7, label_event(), said(record("dependency", [2], confirm="owner"))),
+                  blocked(8, label_event(), said(record("dependency", [2]), login="someone")),
+                  issue(9, *IMPL, body="Depends on #10"), issue(10, *IMPL),
+                  issue(11, *IMPL, "status:blocked", body="Depends on #2", comments=[dep_block(2)])]
+        for number in (6, 11):  # no `Block:` line, so the history is not asked for
+            (self.root / f"{number}-timeline.json").unlink(missing_ok=True)
+        self.write(issues, [], ("main", "dev"))
+        done = self.janitor("--apply", "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        report = json.loads(done.stdout)
+
+        writes = [c["args"] for c in self.calls() if c["args"][1] in ("edit", "comment")]
+        ready = ["--add-label", "status:ready"]
+        self.assertEqual(writes[:-2], [
+            ["issue", "edit", "3", *ready, "--remove-label", "status:blocked"],
+            ["issue", "edit", "9", "--add-label", "status:blocked"],
+            ["issue", "comment", "9", "--body", janitor.dependency_comment([10])],
+            ["issue", "edit", "10", *ready],
+            ["issue", "edit", "11", *ready, "--remove-label", "status:blocked"]])
+
+        url = said("")["html_url"]
+        def entry(number, kind, by=None, until=(), age=3, recorded=True, comment=url):
+            return {"number": number, "kind": kind, "by": by, "until": list(until), "age": age,
+                    "recorded": recorded, "comment": comment, "proposal": None}
+        builder = "Claude, builder job"
+        self.assertEqual(report["blocks"], [
+            entry(4, "design", builder, [9]), entry(5, "owner", builder),
+            entry(6, None, recorded=False), entry(7, None, recorded=False), entry(8, None, recorded=False),
+            entry(9, "dependency", "janitor", [10], age=0, comment=None)])
+        self.assertEqual({o["number"]: o["kind"] for o in report["stall"]["owner_items"]},
+                         {5: "blocked", 6: "unrecorded", 7: "unrecorded", 8: "unrecorded"})
+
+        body = writes[-1][-1]
+        unrecorded = [line for line in body.splitlines() if "(unrecorded)" in line]
+        self.assertEqual(unrecorded, [
+            f"- [ ] #6 (unrecorded) Blocked: waits for #2 ([comment]({url}))",
+            f"- [ ] #7 (unrecorded) invalid `Block:` record: confirm must be janitor for kind dependency ([comment]({url}))",
+            f"- [ ] #8 (unrecorded) {janitor.first_line(record('dependency', [2]))} ([comment]({url}))"])
+        for number in (6, 7, 8):
+            self.assertEqual(body.count(f"- [ ] #{number} "), 1)
+
+    def test_unblock_handshake(self):
+        """A `design` block on #3 waits for the expansion #5, closed by #12 (implemented by
+        Claude). Three runs: the first proposes the release to GPT, the second (no answer)
+        changes nothing, the third (with GPT's ack) releases it. Then the same ack, but #5
+        was reopened before the run: no release, and the proposal is withdrawn."""
+        def run(*after, five=closed(5)):
+            done, writes = self.handshake_run(after, five)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout), writes
+
+        report, writes = run()
+        self.assertEqual([w[:4] for w in writes], [["issue", "comment", "3", "--body"]])
+        posted = writes[0][4]
+        self.assertEqual(janitor.unblock_record(posted), ("proposed", {
+            "block": BLOCK_ID, "resolution": [{"pr": 12, "merge": SHA}], "confirm": "GPT"}))
+        self.assertEqual(report["blocks"][0]["proposal"], {"id": None, "confirm": "GPT", "age": 0})
+        self.assertEqual((report["stall"]["state"], report["stall"]["owner_items"]), ("running", []))
+
+        proposal = said(posted, "2026-12-17T12:00:00Z", cid=201)
+        report, writes = run(proposal)
+        self.assertEqual((writes, report["fixes"]), ([], []))
+        self.assertEqual(report["blocks"][0]["proposal"], {"id": 201, "confirm": "GPT", "age": 0})
+
+        answer = said('Unblock-ack: {"proposal":201,"block":%d,"by":"%s"}' % (BLOCK_ID, GPT_BY), "2026-12-17T12:00:00Z", cid=202)
+        report, writes = run(proposal, answer)
+        self.assertEqual(writes, [["issue", "edit", "3", "--add-label", "status:ready", "--remove-label", "status:blocked"]])
+        self.assertEqual(report["blocks"], [])
+
+        reopened = issue(5, "plan:expansion", "agent:frontier", "status:ready")
+        report, writes = run(proposal, answer, five=reopened)
+        self.assertEqual([w[:4] for w in writes], [["issue", "comment", "3", "--body"]])
+        self.assertEqual(janitor.unblock_record(writes[0][4]), ("withdrawn", {"proposal": 201, "reason": "#5 reopened"}))
+        self.assertEqual(report["blocks"][0]["proposal"], None)
+        # Closed again by hand: GitHub names no closer, so the owner confirms.
+        (self.root / "closers.json").write_text(json.dumps({"5": None}))
+        withdrawal = said(writes[0][4], "2026-12-17T12:00:00Z", cid=203)
+        report, writes = run(proposal, answer, withdrawal, five=closed(5, "2026-12-17T11:59:00Z"))
+        self.assertEqual(janitor.unblock_record(writes[0][4]), ("proposed", {"block": BLOCK_ID, "resolution": [],
+                                                                             "confirm": "owner"}))
+        self.assertEqual([o["number"] for o in report["stall"]["owner_items"]], [3])
+
+    def handshake_run(self, after, five=None, second=None):
+        """One `ci/janitor --apply --json` run on a `design` block of #3 (until #5, closed
+        by #12) with the comments `after`. `second`, if given, is what the comments are
+        from the janitor's second full load on, with #5 as `second_five`: the evidence
+        changes between the plan and the writes, the labels stay."""
+        def fixture(comments, five, suffix=""):
+            block = said(record("design", [5], reason="design unclear"), cid=BLOCK_ID)
+            item = with_timeline(issue(3, *IMPL, "status:blocked"), label_event(), block, *comments)
+            (self.root / f"3-timeline{suffix}.json").write_text(json.dumps([item.pop("timeline")]))
+            (self.root / f"issues{suffix}.json").write_text(json.dumps([PHASE_ISSUE, item, five]))
+        fixture(after, five or closed(5))
+        if not (self.root / "closers.json").exists():
+            (self.root / "closers.json").write_text(json.dumps({"5": {"__typename": "PullRequest", "number": 12,
+                                                                      "repository": {"nameWithOwner": "owner/name"}}}))
+        self.write(json.loads((self.root / "issues.json").read_text()), [merged(12, 5)], ("main", "dev"))
+        if second:
+            fixture(*second, suffix="-2")
+        for name in ("calls", "loads"):
+            (self.root / name).unlink(missing_ok=True)
+        done = self.janitor("--apply", "--json")
+        writes = [c["args"] for c in self.calls() if c["args"][1] in ("edit", "comment") and c["args"][2] == "3"]
+        return done, writes
+
+    def test_release_is_checked_again_before_it_is_applied(self):
+        """The plan says release, but before the label is set the evidence has changed
+        with the labels left as they were: a new `Block:` record, a reject,
+        #5 reopened, or #5's closer gone. The janitor reads everything again, releases
+        nothing and stops with an error; the next run decides."""
+        proposal = said('Unblock-proposed: {"block":%d,"resolution":[{"pr":12,"merge":"%s"}],"confirm":"GPT"}'
+                        % (BLOCK_ID, SHA), "2026-12-17T11:00:00Z", cid=201)
+        answer = said('Unblock-ack: {"proposal":201,"block":%d,"by":"%s"}' % (BLOCK_ID, GPT_BY), "2026-12-17T11:30:00Z", cid=202)
+        later = "2026-12-17T11:45:00Z"
+        cases = {
+            "new block": ((proposal, answer, said(record("design", [5], reason="still unclear"), later, cid=203)), closed(5)),
+            "reject": ((proposal, answer, said('Unblock-reject: {"proposal":201,"block":%d,"by":"%s","reason":"no"}'
+                                                 % (BLOCK_ID, GPT_BY), later, cid=203)), closed(5)),
+            "reopened": ((proposal, answer), issue(5, *IMPL, "status:ready")),
+            "closer gone": ((proposal, answer), closed(5)),
+        }
+        for name, second in cases.items():
+            with self.subTest(name):
+                (self.root / "closers.json").unlink(missing_ok=True)
+                (self.root / "closers-2.json").unlink(missing_ok=True)
+                if name == "closer gone":
+                    (self.root / "closers-2.json").write_text(json.dumps({"5": None}))
+                done, writes = self.handshake_run((proposal, answer), second=second)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn("janitor: the release of #3 no longer holds", done.stderr)
+                self.assertEqual(writes, [])
+                loads = [c["args"][:2] for c in self.calls() if c["args"][:2] == ["issue", "list"]]
+                self.assertEqual(len(loads), 2)  # read again before the write
+        # Unchanged evidence: read again, then released.
+        (self.root / "closers-2.json").unlink(missing_ok=True)
+        done, writes = self.handshake_run((proposal, answer), second=((proposal, answer), closed(5)))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(writes, [["issue", "edit", "3", "--add-label", "status:ready", "--remove-label", "status:blocked"]])
+
+    def test_apply_makes_exactly_the_fixes(self):
+        done = self.janitor("--apply")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("# Janitor report (applied)", done.stdout)
+        # The fixes come first; the status issue is written after them.
+        self.assertEqual([c["args"] for c in self.calls()[3:8]], [
+            ["issue", "edit", "2", "--remove-label", "status:in-progress"],
+            ["issue", "edit", "3", "--add-label", "status:ready", "--remove-label", "status:blocked"],
+            ["issue", "edit", "4", "--add-label", "status:blocked", "--remove-label", "status:ready"],
+            ["issue", "comment", "4", "--body", janitor.BLOCK_COMMENT.format(deps="#3") + "\n\nBlock: "
+             '{"kind":"dependency","by":"janitor","until":[3],"confirm":"janitor","reason":"waits for #3"}'],
+            ["pr", "edit", "5", "--remove-label", "review:needed"],
+        ])
+        self.assertEqual([c["args"][:2] for c in self.calls()[8:9]], [["label", "create"]])
+
+    def test_invalid_running_marker_makes_only_independent_fixes(self):
+        self.write([issue(1, "bug", "phase:running"), *self.issues[1:]], self.prs)
+        done = self.janitor("--apply")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("- " + NO_MILESTONE, done.stdout)
+        self.assertEqual([c["args"] for c in self.calls()[3:5]], [
+            ["issue", "edit", "2", "--remove-label", "status:in-progress"],
+            ["pr", "edit", "5", "--remove-label", "review:needed"],
+        ])
+
+    def test_stall_report(self):
+        hold = [comment("Blocked after 3 reviews: the owner must decide", at="2026-12-10T00:00:00Z")]
+        stalled = [PHASE_ISSUE, issue(2, *IMPL, "status:blocked", comments=hold, created="2026-12-01T00:00:00Z"),
+                   issue(3, *IMPL, "status:blocked", body="Depends on #2", comments=[dep_block(2)])]
+        owner_pr = dict(pr(8, "review:owner", head="issue-9-x"), createdAt="2026-12-11T00:00:00Z")
+        branches = ("main", "dev", "issue-9-x")
+        self.write(stalled, [owner_pr], branches)
+
+        # --json, dry run: the stall, the owner items (oldest first, the chain only at its root) and the line
+        done = self.janitor("--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        report = json.loads(done.stdout)
+        self.assertEqual(report["stall"], {"stalled": True, "state": "stalled-owner", "owner_items": [
+            {"number": 2, "kind": "unrecorded", "reason": "Blocked after 3 reviews: the owner must decide"},
+            {"number": 8, "kind": "owner-review", "reason": "review:owner: only you merge it"}]})
+        line = "@owner tiling-mac stalled: 2 need you (#2 Blocked after 3 reviews: the owner must decide, #8 review:owner: only you merge it)"
+        self.assertEqual(report["notify"], line)
+        self.assertIs(report["push"], True)  # identity "owner": the launcher still pushes the line
+        self.assertLess(len(line), 200)
+        self.assertEqual([c["args"][:2] for c in self.calls()], [["issue", "list"], ["pr", "list"], ["api", "--paginate"]])  # nothing written
+        # From app_since on the App's mention notifies the owner: no push asked for.
+        app = self.janitor("--json", env=dict(self.env, TEST_REGISTRY=registry("app", "2026-12-17T11:00:00Z")))
+        self.assertEqual((json.loads(app.stdout)["notify"], json.loads(app.stdout)["push"]), (line, False), app.stderr)
+
+        # --apply: the label and the issue are created and pinned, the owner is mentioned, the body is rewritten
+        (self.root / "calls").unlink()
+        done = self.janitor("--apply")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("## Stall (stalled-owner)", done.stdout)
+        self.assertIn(f"Notify: {line}", done.stdout)
+        self.assertIn("Status issue: #50 created and pinned", done.stdout)
+        written = [c["args"] for c in self.calls()[3:]]
+        self.assertEqual([a[:2] for a in written], [["label", "create"], ["issue", "create"], ["issue", "pin"],
+                                                    ["issue", "comment"], ["issue", "edit"]])
+        self.assertEqual(written[1][:6], ["issue", "create", "--title", "Pipeline status", "--label", "pipeline:status"])
+        self.assertEqual(written[2], ["issue", "pin", "50"])
+        self.assertEqual(written[3], ["issue", "comment", "50", "--body", line])
+        self.assertEqual(written[4][:4], ["issue", "edit", "50", "--body"])
+        body = written[4][4]
+        self.assertTrue(body.startswith("**Stalled, waiting on the owner** (run 2026-12-17 12:00 UTC)\n"))
+        self.assertIn("- [ ] #2 (unrecorded) Blocked after 3 reviews: the owner must decide", body)
+        self.assertIn("- [ ] #8 (owner-review) review:owner: only you merge it", body)
+        self.assertNotIn("#3", body)
+        self.assertIn("Running milestone: 0 ready, 0 in progress, 2 blocked, oldest block 7 d.", body)
+        stored = {"state": "stalled-owner", "digest": ["#2:unrecorded", "#8:owner-review"], "at": "2026-12-17T12:00:00Z"}
+        self.assertEqual(janitor.read_notify(body), stored)
+        self.assertTrue(body.rstrip().endswith('<!-- pipeline-notify: {"state":"stalled-owner","digest":["#2:unrecorded","#8:owner-review"],"at":"2026-12-17T12:00:00Z"} -->'))
+
+        # The next run finds the issue by its label and rewrites its body; nothing changed, so nobody is mentioned again
+        status = issue(50, "pipeline:status", body=body, milestone=None)
+        self.write([*stalled, status], [owner_pr], branches)
+        (self.root / "calls").unlink()
+        done = self.janitor("--apply", "--json", "--now", "2026-12-17T13:00:00Z")
+        self.assertIsNone(json.loads(done.stdout)["notify"])
+        written = [c["args"] for c in self.calls()[3:]]
+        self.assertEqual([a[:3] for a in written], [["issue", "edit", "50"]])
+        self.assertIn("(run 2026-12-17 13:00 UTC)", written[0][4])
+        self.assertEqual(janitor.read_notify(written[0][4]), stored)  # the time of the last notification is kept
+
+        # More than 24 hours later the reminder comes, and the clock restarts
+        (self.root / "calls").unlink()
+        done = self.janitor("--apply", "--now", "2026-12-18T12:30:00Z")
+        written = [c["args"] for c in self.calls()[3:]]
+        self.assertEqual([a[:3] for a in written], [["issue", "comment", "50"], ["issue", "edit", "50"]])
+        self.assertEqual(written[0][4], line)
+        self.assertEqual(janitor.read_notify(written[1][4])["at"], "2026-12-18T12:30:00Z")
+
+        # Work comes back: running, no mention, stored; the issue is never closed
+        (self.root / "calls").unlink()
+        self.write([*stalled, issue(4, *IMPL, "status:ready"), status], [owner_pr], branches)
+        done = self.janitor("--apply", "--json")
+        report = json.loads(done.stdout)
+        self.assertEqual((report["stall"]["stalled"], report["stall"]["state"], report["notify"]), (False, "running", None))
+        written = [c["args"] for c in self.calls()[3:]]
+        self.assertEqual([a[:3] for a in written], [["issue", "edit", "50"]])
+        self.assertTrue(written[0][4].startswith("**Running** (run"))
+        self.assertEqual(janitor.read_notify(written[0][4])["state"], "running")
+        self.assertFalse(any("close" in c["args"] for c in self.calls()))
+
+    def test_refused_pin_is_reported_once(self):
+        self.write([PHASE_ISSUE, issue(2, *IMPL, "status:ready")], [], ("main", "dev"))
+        done = self.janitor("--apply", env=dict(self.env, FAKE_GH_PIN_FAIL="1"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Status issue: #50 created but not pinned (pinned issues limit reached): pin it yourself", done.stdout)
+        # it exists afterwards, and a later run neither creates nor pins it again
+        (self.root / "calls").unlink()
+        self.write([PHASE_ISSUE, issue(2, *IMPL, "status:ready"), issue(50, "pipeline:status", milestone=None)], [], ("main", "dev"))
+        done = self.janitor("--apply")
+        self.assertNotIn("Status issue:", done.stdout)
+        self.assertEqual([c["args"][:2] for c in self.calls()[3:]], [["issue", "edit"]])
+
+    def test_gh_failure_is_reported(self):
+        done = self.janitor("--apply", env=dict(self.env, FAKE_GH_FAIL="1"))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("janitor: gh issue edit 2 --remove-label status:in-progress failed: HTTP 403", done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

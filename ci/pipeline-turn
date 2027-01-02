@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Which vendor runs the direction check and the retrospective (docs/pipeline.md,
+Job definitions; pipeline/jobs/direction.md and retro.md). Reads GitHub through
+`gh`, writes nothing and prints one JSON line.
+
+    pipeline-turn direction --vendor claude|gpt [--now TIME]
+    pipeline-turn retro --vendor claude|gpt
+
+direction: each merged expansion is audited by the vendor that did not implement
+it. `action` is "new" (open a report issue), "add" (post your part on `report`)
+or "wait" (nothing for this vendor). `expansions` lists the pull requests this
+vendor audits; `window_line` and `part_line` go into the report as they are.
+`carried_over` says that the latest report was replaced without this vendor's
+part, so the run is due whatever else holds.
+
+retro: the vendors take turns. `yours` says whether this vendor writes the next
+report; `by_line` goes into it and the vendor in `second_opinion` is asked.
+
+Exit: 0 printed; 2 error.
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+
+NAMES = {"claude": "Claude", "gpt": "GPT"}
+OTHER = {"claude": "gpt", "gpt": "claude"}
+# A report still missing a part after this long is replaced, its window carried over.
+PART_WAIT = timedelta(days=2)
+IMPLEMENTED_BY = re.compile(r"^\W*Implemented-by:\W*(Claude|GPT|Grok)\b", re.M)
+CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)", re.I)
+PART = re.compile(r"^Direction-part:[ \t]*(Claude|GPT)\b", re.M)
+WINDOW = re.compile(r"^Direction-window:[ \t]*(\S+?)\.\.(\S+)", re.M)
+RETRO_BY = re.compile(r"^Retro-by:[ \t]*(Claude|GPT)\b", re.M)
+
+
+def parse(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def auditor(body):
+    """Who audits an expansion with this pull request body: the vendor that did
+    not implement it. Claude reviews Grok; without a usable line, GPT."""
+    found = IMPLEMENTED_BY.search(body or "")
+    return "claude" if found and found[1] in ("GPT", "Grok") else "gpt"
+
+
+def latest(reports):
+    return max(reports, key=lambda r: (parse(r["createdAt"]), r["number"]), default=None)
+
+
+def inside(expansions, since, until):
+    return [p for p in expansions
+            if (since == "start" or parse(p["mergedAt"]) > parse(since)) and parse(p["mergedAt"]) <= parse(until)]
+
+
+def direction(reports, expansions, vendor, now):
+    """`reports` are the report:direction issues, `expansions` the merged pull
+    requests of expansion issues."""
+    def answer(action, since, until, report=None, carried=False):
+        return {"action": action, "report": report, "since": since, "until": until, "carried_over": carried,
+                "expansions": sorted(p["number"] for p in inside(expansions, since, until)
+                                     if auditor(p["body"]) == vendor),
+                "window_line": f"Direction-window: {since}..{until}", "part_line": f"Direction-part: {NAMES[vendor]}"}
+
+    last, since, lacked = latest(reports), "start", set()
+    if last:
+        window = WINDOW.search(last.get("body") or "")
+        # A report from before parts existed is complete and ends when it was opened.
+        since = last["createdAt"]
+        if window:
+            text = "\n".join([last.get("body") or "", *(c.get("body") or "" for c in last.get("comments", []))])
+            written = {name.lower() for name in PART.findall(text)}
+            missing = {auditor(p["body"]) for p in inside(expansions, *window.groups())} - written
+            since = window[2]
+            if missing:
+                if now - parse(last["createdAt"]) < PART_WAIT:
+                    return answer("add" if vendor in missing else "wait", *window.groups(), last["number"])
+                since, lacked = window[1], missing
+    until = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    owing = {auditor(p["body"]) for p in inside(expansions, since, until)}
+    # With no expansion to audit, GPT looks: Claude wrote the design so far.
+    action = "new" if vendor in (owing or {"gpt"}) else "wait"
+    return answer(action, since, until, carried=action == "new" and vendor in lacked)
+
+
+def retro(reports, vendor):
+    """The vendor that did not write the latest report:retro issue writes the next."""
+    last = latest(reports)
+    turn = "claude"
+    if last:
+        by = RETRO_BY.search(last.get("body") or "")
+        turn = OTHER[by[1].lower() if by else "claude"]  # reports without the line were Claude's
+    return {"turn": turn, "yours": turn == vendor, "previous": last["number"] if last else None,
+            "by_line": f"Retro-by: {NAMES[turn]}", "second_opinion": OTHER[turn]}
+
+
+def gh(*args):
+    done = subprocess.run(["gh", *args, "--limit", "1000"], capture_output=True, text=True, timeout=120)
+    if done.returncode:
+        raise RuntimeError(f"gh {' '.join(args[:2])}: {done.stderr.strip()}")
+    return json.loads(done.stdout)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("job", choices=["direction", "retro"])
+    parser.add_argument("--vendor", required=True, choices=sorted(NAMES))
+    parser.add_argument("--now", help="the current time, ISO 8601 (for tests)")
+    args = parser.parse_args(argv)
+    try:
+        fields = "number,createdAt,body,comments"
+        reports = gh("issue", "list", "--state", "all", "--label", f"report:{args.job}", "--json", fields)
+        if args.job == "retro":
+            print(json.dumps(retro(reports, args.vendor)))
+            return 0
+        planned = {i["number"] for i in gh("issue", "list", "--state", "all", "--label", "plan:expansion",
+                                            "--json", "number")}
+        merged = gh("pr", "list", "--state", "merged", "--base", "dev", "--json", "number,mergedAt,body")
+        expansions = [p for p in merged if planned & {int(n) for n in CLOSES.findall(p.get("body") or "")}]
+        now = parse(args.now) if args.now else datetime.now(timezone.utc)
+        print(json.dumps(direction(reports, expansions, args.vendor, now)))
+        return 0
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+        print(f"pipeline-turn: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

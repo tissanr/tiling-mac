@@ -106,6 +106,8 @@ swift test
 
 `make app` signs local builds ad hoc by default. For a stable signature, put an existing code signing identity in `.signing.local.mk` as `SIGN_IDENTITY := certificate name`, or pass `make app SIGN_IDENTITY="certificate name"`. Switching from an ad hoc signature to a certificate may require granting Accessibility access again.
 
+Changes reach `dev` through pull requests, tested by GitHub Actions. [AGENTS.md](AGENTS.md) has the rules, [docs/pipeline.md](docs/pipeline.md) the jobs that work on the issues.
+
 ## Making a release
 
 1. Raise the version in `AppInfo.plist` (`CFBundleShortVersionString` and `CFBundleVersion`).

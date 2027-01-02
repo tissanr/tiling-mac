@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# The tests of the pipeline's scripts and texts. They touch none of the app's code.
+# ci/run runs them on GitHub Actions; elsewhere only in a container with limits on
+# memory and time, for example with podman:
+#
+#   podman run --rm --memory 2g --memory-swap 2g --pids-limit 512 --timeout 1200 \
+#     -v "$PWD:/src:ro" -w /src <image with bash, git, openssl and Python 3.11 or newer> ci/test-scripts
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [ "${GITHUB_ACTIONS:-}" != true ] && [ ! -e /run/.containerenv ] && [ ! -e /.dockerenv ]; then
+  echo "ci/test-scripts: refused: only on GitHub Actions or in a container (docs/pipeline.md, CI on GitHub Actions)" >&2
+  exit 2
+fi
+export PYTHONDONTWRITEBYTECODE=1
+for test in ci/test-guard-main ci/test-pre-push ci/test-run; do
+  echo "-- $test"
+  bash "$test"
+done
+for test in ci/test-merge-reviewed ci/test-pipeline-checks ci/test-pipeline-review-queue ci/test-pipeline-followups \
+            ci/test-pipeline-lock ci/test-pipeline-token ci/test-janitor ci/test-pipeline-install ci/test-pipeline-run \
+            ci/test-pipeline-turn ci/test-usage-gate ci/test-check-model-names ci/check-model-names; do
+  echo "-- $test"
+  python3 "$test"
+done

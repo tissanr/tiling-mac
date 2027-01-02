@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""The usage gate of the AI jobs (docs/pipeline.md, Usage gate).
+
+    ci/usage-gate --vendor claude --from FILE|-     (the get_usage result)
+    ci/usage-gate --vendor gpt                      (the Codex session logs)
+
+Prints one JSON line {"vendor","windows":[{"name","used_percent","resets_at"}],
+"gated","reason"}. Exit 0 go; 2 gated (a window at 80 % or more that has not
+reset); 3 usage unknown, which fails closed. --now is for tests.
+"""
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+LIMIT = 80
+STALE = timedelta(minutes=15)
+CODEX_WINDOWS = {300: "5-hour", 10080: "weekly"}
+# The get_usage labels that must be present: the account's own windows.
+CLAUDE_REQUIRED = ("5-hour limit", "Weekly · all models")
+
+
+class Unknown(Exception):
+    """The usage cannot be read: the job stops as if gated."""
+
+
+def timestamp(value):
+    moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        raise ValueError("no time zone")
+    return moment
+
+
+def number(value):
+    if type(value) not in (int, float) or not 0 <= value <= 100:
+        raise Unknown(f"not a usage percentage: {value!r}")
+    return value
+
+
+def claude_windows(text):
+    """The windows of a get_usage result."""
+    try:
+        plan = json.loads(text)["plan"]
+        if plan["status"] != "ok":
+            raise Unknown(f"get_usage status is {plan['status']!r}")
+        windows = []
+        for window in plan["windows"]:
+            resets, label = window.get("resetsAt"), window["label"]
+            if not isinstance(label, str) or not label:
+                raise Unknown(f"not a window label: {label!r}")
+            windows.append((label, number(window["percentUsed"]),
+                            None if resets is None else timestamp(resets)))
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise Unknown(f"cannot parse the get_usage result: {error!r}") from error
+    names = [name for name, _, _ in windows]
+    for required in CLAUDE_REQUIRED:
+        if required not in names:
+            raise Unknown(f"no `{required}` window in the get_usage result")
+    return windows
+
+
+def newest_rollout(home):
+    files = list((home / "sessions").glob("**/rollout-*.jsonl"))
+    if not files:
+        raise Unknown(f"no Codex session log under {home / 'sessions'}")
+    return max(files, key=lambda f: (f.stat().st_mtime, f.name))
+
+
+def codex_window(window):
+    """(duration in minutes, used percent, reset time) of one rate-limit window."""
+    if not isinstance(window, dict):
+        raise Unknown(f"not a rate-limit window: {window!r}")
+    minutes, resets = window["window_minutes"], window["resets_at"]
+    # type(), not isinstance(): a boolean is no number.
+    if type(minutes) is not int or type(resets) not in (int, float) or not 0 < resets < float("inf"):
+        raise Unknown(f"not a rate-limit window: {window!r}")
+    return minutes, number(window["used_percent"]), datetime.fromtimestamp(resets, timezone.utc)
+
+
+def codex_windows(home, now):
+    """The windows of the latest rate-limit record of the newest session log.
+    Records of other limits (a non-empty string `limit_id` other than "codex") are
+    not the account's 5-hour and weekly windows and are skipped; a record without
+    `limit_id` is the account's. Any other record that cannot be read, including
+    one with a malformed `limit_id`, is unknown usage, never a reason to take an
+    older one."""
+    try:
+        lines = newest_rollout(home).read_text().splitlines()
+        for line in reversed(lines):
+            if '"token_count"' not in line:
+                continue
+            record = json.loads(line)
+            payload = record.get("payload") or {}
+            if payload.get("type") != "token_count":
+                continue
+            limits = payload.get("rate_limits")
+            if not isinstance(limits, dict):
+                raise Unknown(f"no rate_limits table in the latest token_count record: {limits!r}")
+            limit = limits.get("limit_id", "codex")
+            if not isinstance(limit, str) or not limit:
+                raise Unknown(f"not a limit_id: {limit!r}")
+            if limit != "codex":
+                continue
+            age = now - timestamp(record["timestamp"])
+            if age > STALE:
+                raise Unknown(f"the latest rate-limit record is {int(age.total_seconds() // 60)} minutes old")
+            found = {}
+            for key in ("primary", "secondary"):
+                if limits.get(key) is not None:
+                    minutes, used, resets = codex_window(limits[key])
+                    found[minutes] = (used, resets)
+            missing = [name for minutes, name in CODEX_WINDOWS.items() if minutes not in found]
+            if missing:
+                raise Unknown(f"no {' and '.join(missing)} window in the latest rate-limit record")
+            return [(name, *found[minutes]) for minutes, name in CODEX_WINDOWS.items()]
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, OverflowError) as error:
+        raise Unknown(f"cannot parse the Codex session log: {error!r}") from error
+    raise Unknown("no rate-limit record in the newest Codex session log")
+
+
+def decide(windows, now):
+    """A window is gated at LIMIT or more while it has not reset; one without a
+    reset time has not."""
+    over = [f"{name} at {used:g} %" for name, used, resets in windows
+            if used >= LIMIT and (resets is None or resets > now)]
+    return bool(over), ", ".join(over) or f"every window is below {LIMIT} % or has reset"
+
+
+def report(vendor, windows, gated, reason):
+    listed = [{"name": name, "used_percent": used,
+               "resets_at": None if resets is None else resets.isoformat().replace("+00:00", "Z")}
+              for name, used, resets in windows]
+    print(json.dumps({"vendor": vendor, "windows": listed, "gated": gated, "reason": reason}))
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--vendor", required=True, choices=("claude", "gpt"))
+    parser.add_argument("--from", dest="source", help="the get_usage result (claude), - for stdin")
+    parser.add_argument("--now", help="the current time, ISO 8601 (for tests)")
+    args = parser.parse_args(argv)
+    try:
+        now = timestamp(args.now) if args.now else datetime.now(timezone.utc)
+    except ValueError:
+        parser.error("--now must be ISO 8601 with a time zone")
+    try:
+        if args.vendor == "claude":
+            if args.source is None:
+                raise Unknown("no get_usage result (--from)")
+            try:
+                text = sys.stdin.read() if args.source == "-" else Path(args.source).read_text()
+            except (OSError, UnicodeDecodeError) as error:
+                raise Unknown(f"cannot read the get_usage result: {error}") from error
+            windows = claude_windows(text)
+        else:
+            if args.source is not None:
+                parser.error("--from is only for --vendor claude")
+            windows = codex_windows(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"), now)
+    except Unknown as error:
+        report(args.vendor, [], True, f"usage unknown: {error}")
+        return 3
+    gated, reason = decide(windows, now)
+    report(args.vendor, windows, gated, reason)
+    return 2 if gated else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

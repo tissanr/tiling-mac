@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""GitHub App installation token for the pipeline's jobs (docs/pipeline.md, Job identity).
+
+    ci/pipeline-token                 print an installation token on stdout, nothing else
+    ci/pipeline-token --verify        the same, after checking the token's permissions
+                                      and reading the repository's issues with it
+    ci/pipeline-token --stage         print who writes now, "app" or "owner" (no network)
+
+Set the token only with the snippet in ci/pipeline-env. The App id and
+installation id come from pipeline/registry.toml on origin/dev (or --registry
+FILE, "-" for stdin), the private key from ~/.config/tiling-mac-pipeline/app.pem
+(PIPELINE_KEY overrides the path, for tests). Exits 1 with a message on
+stderr, and never prints the key, nor the token on any error.
+
+PIPELINE_API overrides https://api.github.com for the tests' fake server.
+Only a plain-HTTP loopback address (127.0.0.1, ::1 or localhost) is accepted, so
+the variable cannot send the signed JWT or the token to another host.
+"""
+
+import argparse
+import base64
+import json
+import os
+import re
+import runpy
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+GITHUB = "https://api.github.com"
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+KEY = Path("~/.config/tiling-mac-pipeline/app.pem")
+# docs/pipeline.md, Job identity: exactly these, nothing more.
+PERMISSIONS = {"contents": "write", "issues": "write", "pull_requests": "write", "metadata": "read"}
+TOKEN = re.compile(r"[A-Za-z0-9_.-]{8,}")
+REPO = re.compile(r"([A-Za-z0-9-]+)/[A-Za-z0-9_.-]+")
+
+
+class TokenError(Exception):
+    """Why no token was printed. Never contains the key or the token."""
+
+
+def lock_module():
+    return runpy.run_path(str(Path(__file__).resolve().with_name("pipeline-lock")))
+
+
+def registry_text(source):
+    if source == "-":
+        return sys.stdin.read()
+    if source:
+        try:
+            return Path(source).read_text()
+        except OSError as error:
+            raise TokenError(f"cannot read {source}: {error.strerror}") from None
+    done = subprocess.run(["git", "show", "origin/dev:pipeline/registry.toml"], capture_output=True, text=True)
+    if done.returncode:
+        raise TokenError("cannot read pipeline/registry.toml from origin/dev: run from the checkout after a fetch")
+    return done.stdout
+
+
+def registry(source, locks):
+    try:
+        return locks["parse_registry"](registry_text(source))
+    except locks["RegistryError"] as error:
+        raise TokenError(str(error)) from error
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def jwt(app_id, key, instant):
+    """An RS256 JWT for the App: issued 60 s in the past against clock drift, valid 9 minutes."""
+    header = {"alg": "RS256", "typ": "JWT"}
+    claims = {"iat": int(instant) - 60, "exp": int(instant) + 9 * 60, "iss": app_id}
+    signing_input = ".".join(b64(json.dumps(part, separators=(",", ":")).encode()) for part in (header, claims))
+    done = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(key)], input=signing_input.encode(),
+                          capture_output=True)
+    if done.returncode or not done.stdout:
+        raise TokenError(f"openssl could not sign with the private key at {key}")
+    return signing_input + "." + b64(done.stdout)
+
+
+def private_key():
+    key = Path(os.environ.get("PIPELINE_KEY") or KEY).expanduser()
+    if not key.is_file():
+        raise TokenError(f"no private key at {key} (docs/pipeline.md, the owner's step 2)")
+    if key.stat().st_mode & 0o077:
+        raise TokenError(f"{key} is readable by others: chmod 600 it")
+    return key
+
+
+def api_base():
+    base = os.environ.get("PIPELINE_API")
+    if not base:
+        return GITHUB
+    url = urllib.parse.urlsplit(base)
+    if url.scheme != "http" or url.hostname not in LOOPBACK or url.path not in ("", "/") or url.query:
+        raise TokenError("PIPELINE_API must be http://127.0.0.1:<port> (tests only)")
+    return base.rstrip("/")
+
+
+def call(method, url, bearer):
+    request = urllib.request.Request(url, method=method, headers={
+        "Authorization": "Bearer " + bearer, "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "tiling-mac-pipeline-token"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        try:
+            message = json.loads(error.read()).get("message", "")
+        except (ValueError, AttributeError):
+            message = ""
+        detail = f" ({' '.join(str(message).split())[:120]})" if message else ""
+        raise TokenError(f"GitHub answered {method} {urllib.parse.urlsplit(url).path} with HTTP {error.code}{detail}") from None
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        raise TokenError(f"no answer from {urllib.parse.urlsplit(url).netloc}: {type(error).__name__}") from None
+
+
+def check_permissions(granted):
+    """The verify stage: exactly the permissions of docs/pipeline.md, Job identity."""
+    granted = granted if isinstance(granted, dict) else {}
+    wrong = [f"{name}: {granted.get(name, 'none')}, needs {level}" for name, level in sorted(PERMISSIONS.items())
+             if granted.get(name) != level]
+    wrong += [f"{name}: {granted[name]}, not allowed" for name in sorted(set(granted) - set(PERMISSIONS))]
+    if wrong:
+        raise TokenError("the App's permissions are wrong: " + "; ".join(wrong))
+
+
+def mint(reg, verify, repo, instant):
+    if not (reg["app_id"] and reg["installation"]):
+        raise TokenError("app.id and app.installation are not filled in in pipeline/registry.toml (the owner's step 3)")
+    match = REPO.fullmatch(repo or "")
+    if verify and (not match or match.group(1) != reg["owner"]):
+        raise TokenError(f"--verify needs GH_REPO or --repo, a repository of {reg['owner']}")
+    base = api_base()
+    bearer = jwt(reg["app_id"], private_key(), instant)
+    answer = call("POST", f"{base}/app/installations/{reg['installation']}/access_tokens", bearer)
+    token = answer.get("token") if isinstance(answer, dict) else None
+    if not isinstance(token, str) or not TOKEN.fullmatch(token):
+        raise TokenError("GitHub's answer holds no token")
+    if verify:
+        check_permissions(answer.get("permissions"))
+        issues = call("GET", f"{base}/repos/{repo}/issues?per_page=1&state=all", token)
+        if not isinstance(issues, list):
+            raise TokenError("reading the issues with the token gave no list")
+    return token
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    what = parser.add_mutually_exclusive_group()
+    what.add_argument("--verify", action="store_true", help="check the permissions and read the issues first")
+    what.add_argument("--stage", action="store_true", help='print "app" or "owner": who writes now')
+    parser.add_argument("--registry", help='registry file, "-" for stdin; default origin/dev:pipeline/registry.toml')
+    parser.add_argument("--repo", default=os.environ.get("GH_REPO"), help="OWNER/NAME for --verify (default GH_REPO)")
+    args = parser.parse_args(argv)
+    locks = lock_module()
+    reg = registry(args.registry, locks)
+    if args.stage:
+        sys.stdout.write("app\n" if locks["app_writes"](reg, datetime.now(timezone.utc)) else "owner\n")
+        return 0
+    token = mint(reg, args.verify, args.repo, time.time())
+    sys.stdout.write(token)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except TokenError as error:
+        print(f"pipeline-token: {error}", file=sys.stderr)
+    except Exception as error:  # no traceback: its locals or message could hold the token
+        print(f"pipeline-token: unexpected {type(error).__name__}", file=sys.stderr)
+    sys.exit(1)

@@ -1,0 +1,180 @@
+# A registry with every job, vendor and host, for the tests of ci/pipeline-install.
+# It is not this project's: that is pipeline/registry.toml.
+
+owner = "tissanr"
+# Who jobs write as: "owner", then "verify", then "app" (docs/pipeline.md, Job identity).
+identity = "owner"
+# Set together with identity = "app" (required there, refused otherwise): a UTC
+# time at least one hour after that pull request is merged.
+# app_since = "2027-01-15T12:00:00Z"
+
+[app]
+# The GitHub App `tiling-mac-pipeline`; the ids are filled in by the owner (step 3).
+id = 0
+installation = 0
+bot = "tiling-mac-pipeline[bot]"
+
+# Who runs what. The model of a job is its vendor's `frontier` model: every job
+# runs as frontier (docs/pipeline.md, Job definitions).
+[models.claude]
+frontier = "opus"
+standard = "sonnet"
+light = "haiku"
+
+[models.gpt]
+frontier = "gpt-6.3-astra"
+reasoning = "medium"
+
+# Each host's zone (an IANA name): `cron` below is local time of its run's host, as
+# every scheduler reads it. A host with an enabled run needs one.
+[hosts.mac]
+timezone = "Europe/Berlin"
+
+[hosts.linux]
+timezone = "Europe/Berlin"
+
+# One [[run]] per job, vendor and host. `cron` is `M H * * *`, in the local time of
+# the run's host. `ci/pipeline-install` installs the enabled runs of a host,
+# the janitor's as a plain timer. One host is active at a time. The direction
+# check and the retrospective have a run per vendor; ci/pipeline-turn says whose
+# run has work.
+#
+# `enabled = true`: the host is supposed to run the job; `false`: it doesn't.
+# An enabled run that is off for a while also has, on one line, the key
+# `paused = { since = "2026-12-25T22:12:00Z", until = "2026-12-28T00:00:00Z", reason = "…" }`
+# (all three, times in UTC). `until` is a reminder, not a switch. The janitor's run
+# cannot be paused (docs/pipeline.md, Job definitions).
+
+[[run]]
+job = "builder"
+vendor = "claude"
+host = "mac"
+cron = "0,20,40 * * * *"
+enabled = true
+
+[[run]]
+job = "builder"
+vendor = "gpt"
+host = "mac"
+cron = "20 * * * *"
+enabled = false
+name = "TilingMac GPT builder"
+
+[[run]]
+job = "reviewer"
+vendor = "claude"
+host = "mac"
+cron = "10,40 * * * *"
+enabled = true
+
+[[run]]
+job = "reviewer"
+vendor = "gpt"
+host = "mac"
+cron = "45 * * * *"
+enabled = false
+name = "TilingMac GPT reviewer"
+
+[[run]]
+job = "janitor"
+vendor = "script"
+host = "mac"
+cron = "25,55 * * * *"
+enabled = true
+
+[[run]]
+job = "direction"
+vendor = "gpt"
+host = "mac"
+cron = "30 7 * * *"
+enabled = false
+name = "TilingMac direction check"
+
+[[run]]
+job = "retro"
+vendor = "claude"
+host = "mac"
+cron = "30 8 * * *"
+enabled = true
+
+[[run]]
+job = "direction"
+vendor = "claude"
+host = "mac"
+cron = "30 6 * * *"
+enabled = true
+
+[[run]]
+job = "retro"
+vendor = "gpt"
+host = "mac"
+cron = "30 9 * * *"
+enabled = false
+name = "TilingMac retrospective"
+
+[[run]]
+job = "builder"
+vendor = "claude"
+host = "linux"
+cron = "0,20,40 * * * *"
+enabled = false
+
+[[run]]
+job = "builder"
+vendor = "gpt"
+host = "linux"
+cron = "20 * * * *"
+enabled = false
+name = "TilingMac GPT builder"
+
+[[run]]
+job = "reviewer"
+vendor = "claude"
+host = "linux"
+cron = "10,40 * * * *"
+enabled = false
+
+[[run]]
+job = "reviewer"
+vendor = "gpt"
+host = "linux"
+cron = "45 * * * *"
+enabled = false
+name = "TilingMac GPT reviewer"
+
+[[run]]
+job = "janitor"
+vendor = "script"
+host = "linux"
+cron = "25,55 * * * *"
+enabled = false
+
+[[run]]
+job = "direction"
+vendor = "gpt"
+host = "linux"
+cron = "30 7 * * *"
+enabled = false
+name = "TilingMac direction check"
+
+[[run]]
+job = "retro"
+vendor = "claude"
+host = "linux"
+cron = "30 8 * * *"
+enabled = false
+
+[[run]]
+job = "direction"
+vendor = "claude"
+host = "linux"
+cron = "30 6 * * *"
+enabled = false
+
+[[run]]
+job = "retro"
+vendor = "gpt"
+host = "linux"
+cron = "30 9 * * *"
+enabled = false
+name = "TilingMac retrospective"

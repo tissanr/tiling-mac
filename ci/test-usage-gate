@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Tests for ci/usage-gate: unit tests, and test_usage_gate_cli, which runs the
+real command on a fixture CODEX_HOME. ci/fixtures/codex-rollout.jsonl holds real
+Codex rate-limit records, reduced to their rate-limit fields."""
+
+import copy
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+GATE = HERE / "usage-gate"
+gate = runpy.run_path(str(GATE))
+Unknown = gate["Unknown"]
+PREMIUM, CODEX = [json.loads(line) for line in (HERE / "fixtures" / "codex-rollout.jsonl").read_text().splitlines()]
+NOW = datetime(2026, 12, 23, 2, 50, tzinfo=timezone.utc)
+
+
+def record(primary=None, secondary=None, at=NOW, **changes):
+    """The real record with other percentages, reset times or time."""
+    made = copy.deepcopy(CODEX)
+    made["timestamp"] = at.isoformat().replace("+00:00", "Z")
+    limits = made["payload"]["rate_limits"]
+    for key, change in (("primary", primary), ("secondary", secondary)):
+        limits[key]["resets_at"] = int((NOW + timedelta(hours=1)).timestamp())
+        limits[key].update(change or {})
+    limits.update(changes)
+    return made
+
+
+def claude(five=5, week=10, status="ok", resets="2026-12-23T06:00:00.000Z", **extra):
+    windows = [{"label": "5-hour limit", "percentUsed": five, "resetsAt": resets},
+               {"label": "Weekly · all models", "percentUsed": week, "resetsAt": resets},
+               {"label": "Weekly · Fable", "percentUsed": extra.get("fable", 0), "resetsAt": resets}]
+    return {"plan": {"status": status, "windows": extra.get("windows", windows)}, "context": {}}
+
+
+class Gate(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+
+    def log(self, *lines, name="2026/12/23/rollout-a.jsonl", mtime=None):
+        path = self.home / "sessions" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join((line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines))
+        if mtime:
+            os.utime(path, (mtime, mtime))
+
+    def cli(self, vendor, *args, stdin="", env=None):
+        done = subprocess.run([sys.executable, str(GATE), "--vendor", vendor, *args], input=stdin, text=True,
+                              capture_output=True, timeout=30,
+                              env=dict(os.environ, CODEX_HOME=str(self.home), **(env or {})))
+        return done.returncode, json.loads(done.stdout) if done.stdout else None
+
+    def gpt(self, now=NOW):
+        return self.cli("gpt", "--now", now.isoformat())
+
+    def test_below_and_at_the_limit_on_each_window(self):
+        for primary, secondary, status in ((79.9, 79.9, 0), (80, 0, 2), (0, 80, 2), (100, 100, 2)):
+            with self.subTest(primary=primary, secondary=secondary):
+                self.log(record({"used_percent": primary}, {"used_percent": secondary}))
+                code, out = self.gpt()
+                self.assertEqual((code, out["gated"]), (status, bool(status)), out)
+                self.assertEqual([w["name"] for w in out["windows"]], ["5-hour", "weekly"])
+
+    def test_a_window_past_its_reset_does_not_gate(self):
+        past = int((NOW - timedelta(seconds=1)).timestamp())
+        self.log(record({"used_percent": 99, "resets_at": past}))
+        self.assertEqual(self.gpt()[0], 0)
+
+    def test_windows_are_identified_by_duration(self):
+        swapped = record({"used_percent": 1}, {"used_percent": 90})
+        limits = swapped["payload"]["rate_limits"]
+        limits["primary"], limits["secondary"] = limits["secondary"], limits["primary"]
+        self.log(swapped)
+        code, out = self.gpt()
+        self.assertEqual((code, out["reason"]), (2, "weekly at 90 %"))
+
+    def test_the_latest_record_of_the_account_in_the_newest_log_counts(self):
+        self.log(record({"used_percent": 90}), name="2026/12/22/rollout-old.jsonl", mtime=1_000_000)
+        self.log(record({"used_percent": 95}), "not json", record({"used_percent": 3}), PREMIUM,
+                 {"type": "response_item", "payload": {"text": '"token_count"'}})
+        code, out = self.gpt()
+        self.assertEqual((code, out["windows"][0]["used_percent"]), (0, 3))
+
+    def test_unknown_usage_fails_closed(self):
+        no_secondary = record()
+        no_secondary["payload"]["rate_limits"]["secondary"] = None
+        bad_percent = record({"used_percent": "7"})
+        cases = {
+            "no sessions directory": None,
+            "no rate_limits record": [{"type": "event_msg", "payload": {"type": "token_count", "rate_limits": None}}],
+            "only another limit": [PREMIUM],
+            "stale record": [record(at=NOW - timedelta(minutes=16))],
+            "missing secondary window": [no_secondary],
+            "malformed JSON": [record(), '{"type": "token_count", "token_count'],
+            "not a percentage": [bad_percent],
+            "no timestamp": [{"type": "event_msg", "payload": CODEX["payload"]}],
+        }
+        for what, lines in cases.items():
+            with self.subTest(what):
+                if lines is not None:
+                    self.log(*lines)
+                code, out = self.gpt()
+                self.assertEqual(code, 3, out)
+                self.assertTrue(out["gated"])
+                self.assertTrue(out["reason"].startswith("usage unknown: "), out)
+
+    def test_a_record_15_minutes_old_is_current(self):
+        self.log(record(at=NOW - timedelta(minutes=15)))
+        self.assertEqual(self.gpt()[0], 0)
+
+    def test_claude_windows(self):
+        now = ("--now", "2026-12-23T03:00:00Z")
+        for result, status in ((claude(), 0), (claude(80), 2), (claude(week=80), 2), (claude(fable=81), 2),
+                               (claude(99, resets="2026-12-23T02:00:00Z"), 0), (claude(99, resets=None), 2),
+                               (claude(79, resets=None), 0)):
+            with self.subTest(result=result):
+                self.assertEqual(self.cli("claude", "--from", "-", *now, stdin=json.dumps(result))[0], status)
+        saved = self.home / "usage.json"
+        saved.write_text(json.dumps(claude()))
+        code, out = self.cli("claude", "--from", str(saved), *now)
+        self.assertEqual((code, out["vendor"], len(out["windows"])), (0, "claude", 3))
+
+    def test_claude_unknown_fails_closed(self):
+        week = {"label": "Weekly · all models", "percentUsed": 1, "resetsAt": None}
+        five = {"label": "5-hour limit", "percentUsed": 1, "resetsAt": None}
+        for what, text in (("get_usage error", "Error: not signed in"), ("empty", ""),
+                           ("status", json.dumps(claude(status="error"))), ("no plan", "{}"),
+                           ("no 5-hour window", json.dumps(claude(windows=[week]))),
+                           ("no weekly window", json.dumps(claude(windows=[five]))),
+                           ("percentage", json.dumps(claude(five=None))),
+                           ("reset time", json.dumps(claude(resets="soon")))):
+            with self.subTest(what):
+                code, out = self.cli("claude", "--from", "-", stdin=text)
+                self.assertEqual(code, 3, out)
+                self.assertTrue(out["reason"].startswith("usage unknown: "), out)
+        self.assertEqual(self.cli("claude")[0], 3)
+        self.assertEqual(self.cli("claude", "--from", str(self.home / "none"))[0], 3)
+
+    def test_claude_needs_the_account_wide_weekly_window(self):
+        five = {"label": "5-hour limit", "percentUsed": 1, "resetsAt": None}
+        week = {"label": "Weekly · all models", "percentUsed": 1, "resetsAt": None}
+        fable = {"label": "Weekly · Fable", "percentUsed": 1, "resetsAt": None}
+        for what, windows in (("only a model's week", [five, fable]),
+                              ("a model's 5-hour window", [dict(five, label="5-hour · Fable"), week]),
+                              ("a number as label", [five, week, dict(fable, label=7)]),
+                              ("no label", [five, week, dict(fable, label=None)]),
+                              ("an empty label", [five, week, dict(fable, label="")]),
+                              ("over 100 %", [five, dict(week, percentUsed=101)])):
+            with self.subTest(what):
+                code, out = self.cli("claude", "--from", "-", stdin=json.dumps(claude(windows=windows)))
+                self.assertEqual(code, 3, out)
+                self.assertTrue(out["reason"].startswith("usage unknown: "), out)
+
+    def test_a_malformed_latest_measurement_does_not_fall_back(self):
+        def latest(limits):
+            made = record()
+            made["payload"]["rate_limits"] = limits
+            return made
+
+        over = {"used_percent": 99, "resets_at": True}
+        for what, newest in (("empty", latest({})), ("false", latest(False)), ("a list", latest([])),
+                             ("null", latest(None)), ("boolean reset", record(over)),
+                             ("text reset", record({"resets_at": "1"})),
+                             ("boolean duration", record({"window_minutes": True})),
+                             ("over 100 %", record({"used_percent": 101})),
+                             ("negative", record({"used_percent": -1})),
+                             ("a window that is no table",
+                              latest(dict(CODEX["payload"]["rate_limits"], secondary=[]))),
+                             *((f"limit_id {limit!r}", latest({"limit_id": limit}))
+                               for limit in (False, True, None, "", 7, ["codex"], {}))):
+            with self.subTest(what):
+                self.log(record(at=NOW - timedelta(minutes=1)), newest)
+                code, out = self.gpt()
+                self.assertEqual(code, 3, out)
+                self.assertTrue(out["reason"].startswith("usage unknown: "), out)
+
+    def test_usage_errors(self):
+        for vendor, args in (("gpt", ("--from", "-")), ("gpt", ("--now", "soon"))):
+            self.assertEqual(self.cli(vendor, *args), (2, None))
+
+    def test_usage_gate_cli(self):
+        """The command as a job runs it: its status and its one JSON line, on the real clock."""
+        now = datetime.now(timezone.utc)
+        later = int((now + timedelta(hours=2)).timestamp())
+        for used, age, status in ((12, 1, 0), (81, 1, 2), (12, 20, 3)):
+            with self.subTest(used=used, age=age):
+                self.log(record({"used_percent": used, "resets_at": later}, {"resets_at": later},
+                                at=now - timedelta(minutes=age)))
+                done = subprocess.run([str(GATE), "--vendor", "gpt"], capture_output=True, text=True, timeout=30,
+                                      env=dict(os.environ, CODEX_HOME=str(self.home)))
+                self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+                line, = done.stdout.splitlines()
+                out = json.loads(line)
+                self.assertEqual(set(out), {"vendor", "windows", "gated", "reason"})
+                self.assertEqual((out["vendor"], out["gated"]), ("gpt", status != 0))
+                if status != 3:
+                    reset = datetime.fromtimestamp(later, timezone.utc).isoformat().replace("+00:00", "Z")
+                    self.assertEqual(out["windows"][0], {"name": "5-hour", "used_percent": used, "resets_at": reset})
+        malformed = record(at=now)
+        malformed["payload"]["rate_limits"] = {"limit_id": False}
+        self.log(record({"resets_at": later}, {"resets_at": later}, at=now - timedelta(minutes=1)), malformed)
+        done = subprocess.run([str(GATE), "--vendor", "gpt"], capture_output=True, text=True, timeout=30,
+                              env=dict(os.environ, CODEX_HOME=str(self.home)))
+        self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
+        self.assertTrue(json.loads(done.stdout)["reason"].startswith("usage unknown: "), done.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

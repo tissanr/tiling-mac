@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Runs a pipeline job that needs no model. Today that is the janitor, from the
+plain timer ci/pipeline-install writes (docs/pipeline.md, Janitor).
+
+    pipeline-run janitor [--checkout DIR] [--host mac|linux] [--repo OWNER/NAME]
+                         [--workspace-wait SECONDS]
+
+The timer runs an installed copy of this file, never a working tree's. Each run
+takes the scripts it needs from origin/dev into a private directory: the off
+switches, the job identity (ci/pipeline-env), the fetch under the `workspace`
+lease, `janitor --apply` (which takes the `janitor` lease itself) and a run
+record on every exit.
+
+A `Notify:` line of the janitor, while the App does not post the mention, and a
+failed run are shown as desktop notifications (osascript on macOS, notify-send
+on Linux). A failure is announced once per changed error, and a notification
+that could not be shown is tried again by the next run.
+
+SIGTERM, SIGINT and SIGHUP fail the run like any other error: the running
+command is ended with its process group, `workspace` released and the run
+recorded. Further signals are ignored while that happens.
+
+Exit: 0 done, off or busy; otherwise the status of what failed (3: lost lock;
+128 + the number of the signal that ended the run).
+"""
+
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO = "tissanr/tiling-mac"
+# What a run takes from origin/dev, side by side under their own names.
+SCRIPTS = ("janitor", "pipeline-lock", "pipeline-token", "pipeline-env", "pipeline-followups", "merge-reviewed")
+WORKSPACE_WAIT, RETRY = 120, 10  # seconds
+GRACE = 10  # seconds a command has to end after SIGTERM
+SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+TITLE = "TilingMac janitor"
+# Sources the one copy of the token snippet and hands its result back.
+IDENTITY = '. "$PIPELINE_DIR/pipeline-env"; printf "%s\\n%s" "$PIPELINE_STAGE" "${GH_TOKEN-}"'
+
+
+class Failed(Exception):
+    def __init__(self, reason, text="", status=1, outcome="error"):
+        super().__init__(reason)
+        self.reason, self.text, self.status, self.outcome = reason, text, status or 1, outcome
+
+
+def log(message):
+    print(f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ} {message}", flush=True)
+
+
+def on_signals(handler):
+    for number in SIGNALS:
+        signal.signal(number, handler)
+
+
+def stop(number, frame):
+    on_signals(signal.SIG_IGN)  # the cleanup, and the commands it starts, run to the end
+    raise Failed(f"terminated by {signal.Signals(number).name}", status=128 + number)
+
+
+def end(child):
+    """End the command and whatever it started."""
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        try:
+            child.wait(GRACE)
+        except subprocess.TimeoutExpired:
+            pass
+        os.killpg(child.pid, signal.SIGKILL)  # what ignored SIGTERM
+    except (ProcessLookupError, PermissionError):  # macOS: EPERM once all have exited
+        pass
+    child.wait()
+
+
+def normalize(text):
+    """An error without what differs between two runs that fail the same way."""
+    for pattern, short in ((r"[^\s\"':]*tiling-mac-janitor\.[\w-]+(/[^\s\"':]*)?", "<tmp>"),
+                           (r"/(private/)?(var/folders|tmp)/[^\s\"':]+", "<tmp>"),
+                           (r"[0-9a-f]{8}(-?[0-9a-f]{4}){3}-?[0-9a-f]{12}", "<run>"),
+                           (r"\d{4}-\d\d-\d\d[T ][\d:.]+(Z|[+-][\d:]+)?", "<time>")):
+        text = re.sub(pattern, short, text)
+    return text
+
+
+def last_line(text):
+    lines = text.strip().splitlines()
+    return lines[-1] if lines else ""
+
+
+class Notifier:
+    def __init__(self, state):
+        self.pending, self.error = state / "janitor-pending", state / "janitor-error"
+
+    def deliver(self, message):
+        if sys.platform == "darwin":
+            command = ["osascript", "-e",
+                       f'display notification (system attribute "MSG") with title "{TITLE}"']
+        else:
+            command = ["notify-send", TITLE, message]
+        try:
+            return subprocess.run(command, env=dict(os.environ, MSG=message), capture_output=True,
+                                  timeout=30).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def send(self, message):
+        message = " ".join(message.split())
+        if self.deliver(message):
+            log(f"notified: {message}")
+        else:
+            log(f"notification failed, queued: {message}")
+            with self.pending.open("a") as queue:
+                queue.write(message + "\n")
+
+    def retry(self):
+        if self.pending.is_file():
+            left = [m for m in self.pending.read_text().splitlines() if not self.deliver(m)]
+            self.pending.write_text("".join(m + "\n" for m in left))
+
+    def failure(self, reason, text):
+        error = normalize(f"{reason}: {text}")
+        if not self.error.is_file() or self.error.read_text() != error:
+            self.error.write_text(error)
+            self.send(f"tiling-mac janitor failed: {reason}: {last_line(text)[:150]}")
+
+    def success(self):
+        self.error.unlink(missing_ok=True)
+
+
+class Janitor:
+    def __init__(self, checkout, private, repo, wait):
+        self.checkout, self.private, self.repo, self.wait = checkout, private, repo, wait
+        self.workspace = self.recorded = False
+
+    def run(self, command, timeout=60):
+        with subprocess.Popen(command, cwd=self.checkout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, start_new_session=True) as child:
+            try:
+                out, err = child.communicate(timeout=timeout)
+            except BaseException:  # a timeout or a signal
+                end(child)
+                raise
+        return subprocess.CompletedProcess(command, child.returncode, out, err)
+
+    def git(self, *args, reason="git"):
+        done = self.run(["git", *args], timeout=300)
+        if done.returncode:
+            raise Failed(reason, done.stderr.strip(), done.returncode)
+        return done.stdout
+
+    def extract(self, revision):
+        for name in SCRIPTS:
+            text = self.git("show", f"{revision}:ci/{name}", reason=f"ci/{name} not on dev")
+            (self.private / name).write_text(text)
+
+    def lock(self, *args):
+        return self.run([sys.executable, str(self.private / "pipeline-lock"), *args], timeout=120)
+
+    def identity(self):
+        """Source ci/pipeline-env: from app_since on, GH_TOKEN is the App's."""
+        done = self.run(["sh", "-c", IDENTITY])
+        if done.returncode:
+            raise Failed("no identity to write with", done.stderr.strip(), done.returncode)
+        stage, _, token = done.stdout.partition("\n")
+        if stage == "app":
+            os.environ["GH_TOKEN"] = token
+
+    def record(self, outcome, summary):
+        """The final run record, written once."""
+        if self.recorded or not (self.private / "pipeline-lock").is_file():
+            return
+        try:
+            done = self.lock("record", "janitor", "--outcome", outcome, "--summary", summary[:300])
+            failed = done.stderr.strip() if done.returncode else ""
+        except (OSError, subprocess.TimeoutExpired) as error:
+            failed = str(error)
+        self.recorded = True  # not before: a signal during the write records `error`
+        log(f"run record not written: {failed}" if failed else f"run record: {outcome}")
+
+    def paused(self):
+        done = self.run(["gh", "issue", "list", "--repo", self.repo, "--state", "open", "--label",
+                         "pipeline:status", "--json", "labels"])
+        if done.returncode:
+            raise Failed("off-switch lookup", done.stderr.strip(), done.returncode)
+        return any(label["name"] == "pipeline:paused"
+                   for issue in json.loads(done.stdout) for label in issue["labels"])
+
+    def release_workspace(self):
+        if self.workspace:
+            done = self.lock("release", "workspace")
+            self.workspace = False  # not before: a signal during the release repeats it
+            if done.returncode:
+                log(f"workspace release failed: {done.stderr.strip()}")
+
+    def fetch(self):
+        """The captured dev revision, fetched under `workspace`; None if it stays busy."""
+        deadline = time.monotonic() + self.wait
+        while True:
+            # Ours from before the call: a signal may come after the lease is written.
+            # A release never touches another run's lease.
+            self.workspace = True
+            done = self.lock("take", "workspace")
+            if done.returncode == 0:
+                break
+            self.workspace = False
+            if done.returncode != 4:
+                raise Failed("workspace lease", done.stderr.strip(), done.returncode)
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(min(RETRY, max(0, deadline - time.monotonic())))
+        self.git("fetch", "--prune", "origin", reason="fetch")
+        revision = self.git("rev-parse", "--verify", "origin/dev", reason="fetch").strip()
+        self.release_workspace()
+        return revision
+
+    def apply(self):
+        """(run record outcome, its summary, the line to notify)."""
+        done = self.run([sys.executable, str(self.private / "janitor"), "--repo", self.repo, "--apply"],
+                        timeout=None)
+        report = done.stdout + done.stderr
+        print(report, end="", flush=True)
+        if done.returncode == 4:
+            return "busy", "janitor lease busy", None
+        if done.returncode == 3:
+            raise Failed("ci/janitor lost its lock", report.strip(), 3, "lost lock")
+        if done.returncode:
+            raise Failed(f"ci/janitor exit {done.returncode}", report.strip(), done.returncode)
+        if re.search(r"^janitor: pipeline paused", done.stdout, re.M):
+            return "off", "pipeline paused", None
+        summary = ";".join(re.findall(r"^## (.*)$", done.stdout, re.M)) or "janitor applied"
+        line = re.search(r"^Notify:\s*(.+)$", done.stdout, re.M)
+        push = line and not re.search(r"^Push: no", done.stdout, re.M)
+        return "done", summary, line[1] if push else None
+
+
+def janitor(job, off, notifier):
+    job.git("rev-parse", "--git-dir", reason="no git checkout")
+    # The scripts of the last trusted fetch, to serialize the next one.
+    job.extract("origin/dev")
+    if off.exists():
+        log(f"off switch {off} present, stopping")
+        job.record("off", f"off switch {off} on this host")
+        return
+    job.identity()
+    if job.paused():
+        log("pipeline paused (pipeline:status carries pipeline:paused), stopping")
+        job.record("off", "pipeline paused")
+        return
+    revision = job.fetch()
+    if revision is None:
+        log("workspace busy, skipping this slot")
+        job.record("busy", "workspace lease busy")
+        return
+    log(f"dev {revision}")
+    job.extract(revision)
+    job.identity()
+    outcome, summary, note = job.apply()
+    if outcome == "done":
+        notifier.success()
+    job.record(outcome, summary)
+    if note:
+        notifier.send(note)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("job", choices=["janitor"])
+    parser.add_argument("--checkout", default=os.environ.get("PIPELINE_REPO") or ".",
+                        help="the main checkout")
+    parser.add_argument("--host", default=os.environ.get("PIPELINE_HOST")
+                        or ("mac" if sys.platform == "darwin" else "linux"), help="this host's registry name")
+    parser.add_argument("--repo", default=os.environ.get("GH_REPO") or REPO)
+    parser.add_argument("--workspace-wait", type=int, default=WORKSPACE_WAIT,
+                        help="seconds to retry a busy `workspace` lease")
+    args = parser.parse_args(argv)
+    state = Path.home() / ".local" / "state" / "tiling-mac-pipeline"
+    state.mkdir(parents=True, exist_ok=True)
+    notifier = Notifier(state)
+    run = str(uuid.uuid4())
+    os.environ.update(GH_REPO=args.repo, PIPELINE_JOB=args.job, PIPELINE_VENDOR="script", PIPELINE_MODEL="script",
+                      PIPELINE_HOST=args.host.capitalize(), PIPELINE_RUN=run,
+                      PIPELINE_STARTED=f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}")
+    log(f"start run {run}")
+    notifier.retry()
+    with tempfile.TemporaryDirectory(prefix="tiling-mac-janitor.") as private:
+        os.environ["PIPELINE_DIR"] = private
+        job = Janitor(Path(args.checkout), Path(private), args.repo, args.workspace_wait)
+        try:
+            on_signals(stop)
+            janitor(job, Path.home() / ".config" / "tiling-mac-pipeline" / "off", notifier)
+            on_signals(signal.SIG_IGN)
+        except Exception as error:
+            on_signals(signal.SIG_IGN)
+            failed = error if isinstance(error, Failed) else Failed("unexpected error", f"{type(error).__name__}: {error}")
+            log(f"FAILED: {failed.reason}\n{failed.text}")
+            try:
+                job.release_workspace()
+            except (OSError, subprocess.TimeoutExpired) as release:
+                log(f"workspace release failed: {release}")
+            job.record(failed.outcome, f"{failed.reason}: {last_line(failed.text)}")
+            notifier.failure(failed.reason, failed.text)
+            return failed.status
+    log("done")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

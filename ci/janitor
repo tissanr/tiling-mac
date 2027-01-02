@@ -1,0 +1,1491 @@
+#!/usr/bin/env python3
+"""Janitor: finds drift in the issue and pull request bookkeeping and repairs
+what the rules of AGENTS.md and docs/pipeline.md decide unambiguously.
+
+    ci/janitor [--repo OWNER/NAME] [--apply] [--json] [--owner LOGIN] [--now ISO-8601] [--host NAME]
+
+Without --apply it only prints the report. With --apply it makes the fixes
+through `gh` and prints the same report. Everything a rule cannot decide alone
+is listed under "Needs a human" and never changed.
+
+It also decides whether the pipeline is stalled (nothing to work on), who is
+waited for (the owner items) and whether to notify the owner. With --apply it
+keeps the `Pipeline status` issue up to date and posts the mention comment;
+--json prints the result as JSON (`stall`, `notify`, `push`) instead of the text.
+`push` says whether the launcher must still deliver the notify line itself: it is
+false from the time the App posts the mention (identity "app", from app_since on).
+
+It reports on the registry's runs (pipeline/registry.toml): missed ones (their
+`cron` is local time of their host), run records under another model, and, for the
+host named by --host or PIPELINE_HOST, launchers that differ from it
+(ci/pipeline-install --check). A paused run is shown as such and is not missed;
+after its `until` the owner is asked.
+
+A block says why an item is `status:blocked` in a `Block:` record (docs/pipeline.md,
+Block records). `blocks` in --json lists every block with its record, if it has one,
+and its current release proposal. A `design` block is released by a handshake: the
+janitor proposes (`Unblock-proposed:`), the confirming vendor or the owner answers
+(`Unblock-ack:` or `Unblock-reject:`), and the janitor checks again, then releases.
+
+It runs ci/pipeline-followups (which reads review records with ci/merge-reviewed), both
+beside it, and reports under `Runs` each pull request still listed more than 24 hours
+after its merge; without the command it says that the check was skipped. All open
+`followup` issues together are one owner item of kind `followups` once the oldest
+has been open for 14 days.
+"""
+
+import argparse
+import json
+import os
+import re
+import runpy
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# A legacy launcher extracts a single randomly named file into /tmp.
+# Never load a sibling from that shared directory.
+if Path(__file__).name != "janitor":
+    sys.exit("extract janitor and pipeline-lock together in a private directory")
+locks = runpy.run_path(str(Path(__file__).resolve().with_name("pipeline-lock")))
+
+STALE_CLAIM = timedelta(hours=24)
+USAGE_BLIND = timedelta(hours=24)
+CHECKS_WAIT = timedelta(hours=3)  # a builder's pull request without a label, while it waits for GitHub Actions
+REVIEWER_SILENT = timedelta(hours=2)
+NEUTRAL_OUTCOMES = ("off", "busy")  # these runs never measured the usage
+DEPENDS_LINE = re.compile(r"^\W*depends on\b(.*)$", re.I | re.M)
+ISSUE_REF = re.compile(r"#(\d+)")
+CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", re.I)
+STATUS_TITLE = "Pipeline status"
+STATUS_LABEL = "pipeline:status"
+REMIND = timedelta(hours=24)
+STALLED = ("stalled-owner", "stalled-unknown")
+NOTIFY_LINE = re.compile(r"<!-- pipeline-notify: (\{.*\}) -->")
+NOTIFY_MAX = 200
+BLOCK_WORD = re.compile(r"\bblock", re.I)
+# The start of a block record's line; the JSON after it is checked by parse_block.
+BLOCK_LINE = re.compile(r"^Block:(.*)$", re.M)
+BLOCK_KEYS = {"kind", "by", "until", "confirm", "reason"}
+CONFIRM = {"dependency": "janitor", "design": "resolver", "owner": "owner"}
+BLOCK_COMMENT = "Blocked on dependencies: {deps} still open. The janitor sets `status:ready` once they are closed."
+# The release handshake (docs/pipeline.md, Block records): one record line per comment.
+UNBLOCK_LINE = re.compile(r"^Unblock-(proposed|ack|reject|withdrawn):(.*)$", re.M)
+UNBLOCK_KEYS = {"proposed": {"block", "resolution", "confirm"}, "ack": {"proposal", "block", "by"},
+                "reject": {"proposal", "block", "by", "reason"}, "withdrawn": {"proposal", "reason"}}
+OTHER_VENDOR = {"Claude": "GPT", "GPT": "Claude"}
+IMPLEMENTED_BY = re.compile(r"^\W*Implemented-by:(.*)$", re.M)
+ANSWER_WAIT = timedelta(hours=24)
+UNANSWERED_WAIT = timedelta(hours=24)  # after a merge, for ci/pipeline-followups
+FOLLOWUPS_WAIT = timedelta(days=14)  # the oldest open `followup` issue, before the owner is reminded
+# Match the entire comment so mixed reasons never qualify. Only this affirmative evidence
+# counts as a dependency block: an absent or ambiguous signal must never clear a block, because
+# clearing a block someone set on purpose is the costly mistake. Issues without comments are
+# handled by `initial_dependency_block`, which reads their event history instead.
+DEPENDENCY_BLOCK = re.compile(
+    "^" + re.escape(BLOCK_COMMENT).replace(re.escape("{deps}"), r"(#\d+(?:, #\d+)*)") + "$")
+
+
+def labels(item):
+    return {label["name"] for label in item.get("labels", [])}
+
+
+def prefixed(item, prefix):
+    return sorted(name for name in labels(item) if name.startswith(prefix))
+
+
+def dependencies(body):
+    """The issue numbers named on `Depends on` lines, in order, without repeats."""
+    found = []
+    for line in DEPENDS_LINE.findall(body or ""):
+        for number in ISSUE_REF.findall(line):
+            if int(number) not in found:
+                found.append(int(number))
+    return found
+
+
+def parse_time(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def initial_dependency_block(issue, prerequisites):
+    """Expansions can create their implementation issues already blocked."""
+    if issue.get("comments") != [] or prefixed(issue, "plan:") != ["plan:implementation"]:
+        return False
+    changes = [(event["event"], event["label"]["name"], event["created_at"])
+               for event in issue.get("events", [])
+               if event["event"] in ("labeled", "unlabeled")
+               and event["label"]["name"].startswith(("status:", "plan:"))]
+    if len(changes) != 2 or {c[:2] for c in changes} != {
+            ("labeled", "plan:implementation"), ("labeled", "status:blocked")}:
+        return False
+    # GitHub records creation labels as separate events a few seconds apart.
+    created = parse_time(issue["createdAt"])
+    times = [parse_time(c[2]) for c in changes]
+    if min(times) < created or max(times) > created + timedelta(seconds=10):
+        return False
+    return any(dep.get("closedAt") and parse_time(dep["createdAt"]) <= created
+               and parse_time(dep["closedAt"]) > max(times) for dep in prerequisites)
+
+
+def blocked_by_dependencies_only(issue, deps):
+    """For commented blocks require the janitor's exact dependency notice.
+
+    Only affirmative evidence counts: the latest blocking comment must be the janitor's exact
+    notice (see DEPENDENCY_BLOCK). Any other comment, or no notice at all, does not count here,
+    since an absent or ambiguous signal must never clear a block someone set on purpose.
+    Issues without comments are handled by `initial_dependency_block` from their event history.
+    """
+    about_blocking = [c for c in issue.get("comments", []) if BLOCK_WORD.search(c.get("body", ""))]
+    if not about_blocking:
+        return False
+    match = DEPENDENCY_BLOCK.match(about_blocking[-1].get("body", "").strip())
+    if not match:
+        return False
+    return all(int(n) in deps for n in ISSUE_REF.findall(match.group(1)))
+
+
+def dependency_comment(numbers):
+    """The janitor's block comment: the notice for people, then the record."""
+    record = {"kind": "dependency", "by": "janitor", "until": list(numbers), "confirm": "janitor",
+              "reason": f"waits for {refs(numbers)}"}
+    return (BLOCK_COMMENT.format(deps=refs(numbers)) + "\n\nBlock: "
+            + json.dumps(record, separators=(",", ":"), ensure_ascii=False))
+
+
+def unique(pairs):
+    """A JSON object hook that refuses a repeated key."""
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("a key is repeated")
+    return dict(pairs)
+
+
+def parse_block(body, number):
+    """The one block record of a comment on issue `number`. ValueError says what is wrong."""
+    lines = BLOCK_LINE.findall(body)
+    if len(lines) != 1:
+        raise ValueError(f"{len(lines)} `Block:` lines, not one")
+    try:
+        record = json.loads(lines[0], object_pairs_hook=unique)
+    except json.JSONDecodeError:
+        raise ValueError("not valid JSON") from None
+    if not isinstance(record, dict) or set(record) != BLOCK_KEYS:
+        raise ValueError(f"the keys must be exactly {', '.join(sorted(BLOCK_KEYS))}")
+    kind, until = record["kind"], record["until"]
+    if not isinstance(kind, str) or kind not in CONFIRM:
+        raise ValueError(f"kind must be one of {', '.join(CONFIRM)}")
+    if record["confirm"] != CONFIRM[kind]:
+        raise ValueError(f"confirm must be {CONFIRM[kind]} for kind {kind}")
+    for key in ("by", "reason"):
+        text = record[key]
+        if not isinstance(text, str) or not text.strip() or len(text.splitlines()) != 1:
+            raise ValueError(f"{key} must be one line of text")
+    if not isinstance(until, list) or any(type(n) is not int or n < 1 or n == number for n in until):
+        raise ValueError("until must be a list of numbers of other issues or pull requests")
+    # An empty list would release the block at once, or never.
+    if bool(until) == (kind == "owner"):
+        raise ValueError("until must be empty for kind owner and name at least one number otherwise")
+    return record
+
+
+def counts_as_author(login, posted, registry):
+    """Only the pipeline's identity and the owner write records (docs/pipeline.md, Job identity)."""
+    return bool(registry) and (login == registry["owner"]
+                               or login == registry["bot"] and locks["app_writes"](registry, posted))
+
+
+def recorded_block(issue, registry):
+    """The block set by the latest record since `status:blocked` was last added, from
+    the issue's timeline; None if there is no such record. Its `kind` is None if the
+    record is invalid or does not cover everything said since."""
+    comments, since = [], None
+    for event in issue.get("timeline", []):
+        if event["event"] == "labeled" and event["label"]["name"] == "status:blocked":
+            since = parse_time(event["created_at"])
+        elif event["event"] == "commented":
+            comments.append(event)
+    if since is None:
+        return None
+    comments = [c for c in comments if parse_time(c["created_at"]) >= since]
+    theirs = [k for k, c in enumerate(comments) if BLOCK_LINE.search(c["body"] or "")
+              and counts_as_author((c["user"] or {}).get("login"), parse_time(c["created_at"]), registry)]
+    if not theirs:
+        return None
+    comment = comments[theirs[-1]]
+    # `id` and `after` (the comments since) are what the release handshake reads.
+    found = {"kind": None, "by": None, "until": [], "recorded": False, "id": comment.get("id"),
+             "after": comments[theirs[-1] + 1:], "since": parse_time(comment["created_at"]),
+             "comment": comment["html_url"]}
+    try:
+        record = parse_block(comment["body"], issue["number"])
+    except ValueError as error:
+        return dict(found, reason=f"invalid `Block:` record: {error}")
+    # A dependency block is released without anyone looking again, so a later
+    # comment about blocking, by anyone, holds it (as for the plain notice).
+    later = [c for c in comments[theirs[-1] + 1:] if BLOCK_WORD.search(c["body"] or "")]
+    if record["kind"] == "dependency" and later:
+        return dict(found, since=parse_time(later[-1]["created_at"]), comment=later[-1]["html_url"],
+                    reason=first_line(later[-1]["body"]))
+    return dict(found, kind=record["kind"], by=record["by"], until=record["until"], recorded=True,
+                reason=record["reason"])
+
+
+def current_block(issue, issues, registry):
+    """The block that governs a `status:blocked` item: {kind, by, until, recorded,
+    since, comment, reason}. `kind` None is an unrecorded block: no valid record, and
+    not one of the older forms that still count as dependency blocks."""
+    found = recorded_block(issue, registry)
+    if found:
+        return found
+    deps = dependencies(issue.get("body"))
+    about = [c for c in issue.get("comments", []) if BLOCK_WORD.search(c.get("body", ""))]
+    found = {"kind": None, "by": None, "until": [], "recorded": False, "since": block_since(issue),
+             "comment": about[-1].get("url") if about else None, "reason": block_reason(issue)}
+    if blocked_by_dependencies_only(issue, deps):
+        named = DEPENDENCY_BLOCK.match(about[-1]["body"].strip()).group(1)
+        return dict(found, kind="dependency", by="janitor", until=[int(n) for n in ISSUE_REF.findall(named)])
+    waits = any(d in issues and d != issue["number"] and issues[d]["state"] == "OPEN" for d in deps)
+    if (not about and waits) or initial_dependency_block(issue, (issues[d] for d in deps if d in issues)):
+        return dict(found, kind="dependency", until=deps)
+    return found
+
+
+def one_line_text(value):
+    return isinstance(value, str) and bool(value.strip()) and len(value.splitlines()) == 1
+
+
+def comment_id(value):
+    return type(value) is int and value > 0
+
+
+def unblock_record(body):
+    """The one `Unblock-…:` record of a comment as (kind, fields); None if it has none,
+    more than one, or a malformed one (wrong JSON, keys or types)."""
+    lines = UNBLOCK_LINE.findall(body or "")
+    if len(lines) != 1:
+        return None
+    kind, text = lines[0]
+    try:
+        record = json.loads(text, object_pairs_hook=unique)
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or set(record) != UNBLOCK_KEYS[kind]:
+        return None
+    if any(not one_line_text(record[key]) for key in ("by", "reason") if key in record):
+        return None
+    if "block" in record and not comment_id(record["block"]):
+        return None
+    # Only an ack of an `owner` block names no proposal (there is none to name).
+    if "proposal" in record and not (comment_id(record["proposal"]) or kind == "ack" and record["proposal"] is None):
+        return None
+    if kind == "proposed":
+        entries, confirm = record["resolution"], record["confirm"]
+        # A merged pull request GitHub reports no merge commit for has `"merge":null`;
+        # without the commit no vendor can review it, so only the owner confirms.
+        if confirm not in ("Claude", "GPT", "owner") or not isinstance(entries, list) or any(
+                not isinstance(e, dict) or set(e) != {"pr", "merge"} or not comment_id(e["pr"])
+                or not (one_line_text(e["merge"]) or e["merge"] is None and confirm == "owner") for e in entries):
+            return None
+    return kind, record
+
+
+def vendor(text):
+    """`Claude` or `GPT` when `text` starts with that word (an `Implemented-by:` line,
+    an answer's `by`), `owner` for exactly `owner`, else None."""
+    if (text or "").strip() == "owner":
+        return "owner"
+    match = re.match(r"\s*([A-Za-z]+)", text or "")
+    return match.group(1) if match and match.group(1) in OTHER_VENDOR else None
+
+
+def merge_commit(pr):
+    return (pr.get("mergeCommit") or {}).get("oid")
+
+
+def resolution(until, issues, prs, closers):
+    """The merged pull requests that closed the `until` items, each with its merge
+    commit, and who confirms the release: the vendor not named by their
+    `Implemented-by:` lines, or `owner` if they name different vendors, one names none,
+    or an item's current close is not a merged pull request's.
+
+    For an `until` issue only its latest close counts, as GitHub records it in
+    `closers` (number -> {"pr": n} or {"commit": sha}, None if closed by hand): a
+    pull request that merely names it, or merged before it was reopened, is none."""
+    merged = {p["number"]: p for p in prs if p["state"] == "MERGED"}
+    by_commit = {merge_commit(p): p for p in merged.values() if merge_commit(p)}
+    found, owner = {}, False
+    for n in until:
+        if n in issues:
+            closer = closers.get(n) or {}
+            p = merged.get(closer.get("pr")) or by_commit.get(closer.get("commit"))
+        else:
+            p = merged.get(n)
+        owner = owner or p is None
+        if p is not None:
+            found[p["number"]] = p
+    entries = [{"pr": n, "merge": merge_commit(p)} for n, p in sorted(found.items())]
+    named = set()
+    for p in found.values():
+        names = {vendor(line) for line in IMPLEMENTED_BY.findall(p.get("body") or "")}
+        named |= names or {None}
+    if owner or len(named) != 1 or None in named or "owner" in named or any(e["merge"] is None for e in entries):
+        return entries, "owner"
+    return entries, OTHER_VENDOR[named.pop()]
+
+
+def closed_at(thing):
+    return parse_time(thing["closedAt"]) if thing and thing.get("closedAt") else None
+
+
+def handshake(block, things, issues, prs, closers, registry, now, hold=False):
+    """The release handshake of a `design` block (docs/pipeline.md, Block records).
+    Returns {posts: [(why, comment)], release: why or None, owner: reason or None (an
+    owner item), pending: whether a vendor's answer is awaited, proposal: {id, confirm,
+    since} or None}. `hold` (a `Depends on` issue is open): only withdraw a proposal
+    that no longer holds; release, propose and ask nothing until it closes."""
+    out = {"posts": [], "release": None, "owner": None, "pending": False, "proposal": None}
+    answers = []  # (kind, record, comment) of everything said since the block, in order
+    for c in block["after"]:
+        login, posted = (c["user"] or {}).get("login"), parse_time(c["created_at"])
+        found = unblock_record(c["body"]) if counts_as_author(login, posted, registry) else None
+        if found:
+            answers.append((*found, dict(c, login=login, posted=posted)))
+
+    def counts(proposal, record, c):
+        """An answer counts from the pipeline identity for the confirming vendor, or
+        from the owner's login as `owner`, and only for this block and proposal."""
+        by = vendor(record["by"])
+        return (record["proposal"] == proposal["id"] and record["block"] == block["id"]
+                and (by in OTHER_VENDOR and by == proposal["confirm"] or by == "owner" and c["login"] == registry["owner"]))
+
+    latest = None  # the latest proposal for this block, with its fate
+    for kind, record, c in answers:
+        if kind == "proposed" and record["block"] == block["id"]:
+            latest = {"id": c.get("id"), "since": c["posted"], "resolution": record["resolution"],
+                      "confirm": record["confirm"], "fate": None}
+        elif not latest or latest["fate"] not in (None, "acked"):
+            continue  # nothing current to answer or withdraw
+        elif kind == "withdrawn" and record["proposal"] == latest["id"]:
+            latest["fate"] = "withdrawn"
+        elif kind == "reject" and counts(latest, record, c):
+            # A reject ends the proposal even after an ack: never release on a contested answer.
+            latest.update(fate="rejected", answer=record)
+        elif kind == "ack" and latest["fate"] is None and counts(latest, record, c):
+            latest.update(fate="acked", answer=record)
+
+    until = block["until"]
+    open_ = [n for n in until if n not in things or things[n]["state"] == "OPEN"]
+    current = latest if latest and latest["fate"] in (None, "acked") else None
+
+    def changed(proposal, entries, confirm):
+        # An `until` item closed after the proposal was reopened and closed again since.
+        return ((proposal["resolution"], proposal["confirm"]) != (entries, confirm)
+                or any((closed_at(things.get(n)) or proposal["since"]) > proposal["since"] for n in until))
+
+    def withdraw(reason):
+        record = {"proposal": current["id"], "reason": reason}
+        out["posts"].append((f"release proposal withdrawn: {reason}", "The janitor withdraws its release proposal.\n\n"
+                             "Unblock-withdrawn: " + json.dumps(record, separators=(",", ":"), ensure_ascii=False)))
+
+    if open_:
+        if current:
+            withdraw(f"{refs(open_)} reopened")
+        return out
+    entries, confirm = resolution(until, issues, prs, closers)
+    if current and changed(current, entries, confirm):
+        withdraw("the resolution changed")
+        if hold:
+            return out
+    elif current and hold:
+        out["proposal"] = current
+        return out
+    elif current:
+        if current["fate"] == "acked":
+            out["acked"] = current["id"]
+            out["release"] = f"release confirmed by {current['answer']['by']}; {refs(until)} still closed, resolution unchanged"
+            return out
+        out["proposal"] = current
+        if current["confirm"] == "owner":
+            out["owner"] = f"{refs(until)} closed, confirm the release: {block['reason']}"
+        elif now - current["since"] >= ANSWER_WAIT:
+            out["owner"] = f"no answer from {current['confirm']} for 24 h, confirm the release: {block['reason']}"
+        else:
+            out["pending"] = True
+        return out
+    elif hold:
+        return out
+    elif latest and latest["fate"] == "rejected" and not changed(latest, entries, confirm):
+        answer = latest["answer"]
+        out["owner"] = f"release rejected by {answer['by']}: {answer['reason']}"
+        return out
+    record = {"block": block["id"], "resolution": entries, "confirm": confirm}
+    who = "the owner confirms" if confirm == "owner" else f"{confirm} confirms (or the owner)"
+    out["posts"].append((f"{refs(until)} closed: release proposed, {confirm} confirms",
+                         f"{refs(until)} closed. The janitor proposes releasing this block; {who} with "
+                         "`Unblock-ack:` or `Unblock-reject:` (docs/pipeline.md, Block records).\n\n"
+                         "Unblock-proposed: " + json.dumps(record, separators=(",", ":"), ensure_ascii=False)))
+    out["proposal"] = {"id": None, "confirm": confirm, "since": now}
+    if confirm == "owner":
+        out["owner"] = f"{refs(until)} closed, confirm the release: {block['reason']}"
+    else:
+        out["pending"] = True
+    return out
+
+
+def owner_released(block, registry):
+    """An `owner` block is released by the owner's `Unblock-ack:` for it (or a status label)."""
+    for c in block["after"]:
+        login = (c["user"] or {}).get("login")
+        found = unblock_record(c["body"])
+        if (found and found[0] == "ack" and registry and login == registry["owner"]
+                and found[1]["proposal"] is None and found[1]["block"] == block["id"]
+                and vendor(found[1]["by"]) == "owner"):
+            return True
+    return False
+
+
+def linked_issues(pr):
+    numbers = {int(n) for n in CLOSES.findall(pr.get("body") or "")}
+    match = re.match(r"issue-(\d+)-", pr.get("headRefName", ""))
+    if match:
+        numbers.add(int(match.group(1)))
+    return numbers
+
+
+def waits_for_checks(pr, now):
+    """Whether a pull request without a `review:` label is a builder's that was opened,
+    or pushed to, so recently that its checks may still run or be fixed."""
+    if pr.get("isCrossRepository") or not any("builder job" in line for line in IMPLEMENTED_BY.findall(pr.get("body") or "")):
+        return False
+    times = [pr["createdAt"]] if pr.get("createdAt") else []
+    times += [c["committedDate"] for c in pr.get("commits", []) if c.get("committedDate")]
+    return bool(times) and now - max(map(parse_time, times)) <= CHECKS_WAIT
+
+
+def last_activity(issue):
+    times = [parse_time(c["createdAt"]) for c in issue.get("comments", []) if c.get("createdAt")]
+    if issue.get("createdAt"):
+        times.append(parse_time(issue["createdAt"]))
+    return max(times) if times else None
+
+
+def refs(numbers):
+    return ", ".join(f"#{n}" for n in numbers)
+
+
+class Plan:
+    def __init__(self):
+        self.fixes = []
+        self.human = []
+        self.human_items = []  # (number, text, kind), for the owner items
+        self.milestone = None
+        self.blocks = {}  # number -> current_block of every open, blocked plan item
+        self.releases = {}  # number -> (block id, proposal id) of each release by a record, checked again before it is applied
+        self.stall = None
+        self.counts = None
+        self.notify = None
+        self.stored = None
+        self.status_notes = []
+        self.jobs = []
+        self.reports = []  # about the runs: missed, other model, launcher drift
+        self.usage_blind = []  # vendors whose usage cannot be read
+        self.reviewers_down = []  # vendors whose reviewer cannot run
+        self.pauses_ended = []  # paused runs of the registry whose `until` has passed
+        self.identity_ready = False
+        self.push = False
+
+    def fix(self, kind, number, why, add=(), remove=(), comment=None):
+        self.fixes.append({"kind": kind, "number": number, "add": list(add), "remove": list(remove),
+                           "comment": comment, "why": why})
+
+    def report(self, number, text, pr=False, kind="needs-human"):
+        self.human.append(f"{'PR ' if pr else ''}#{number}: {text}" if number else text)
+        self.human_items.append((number, text, kind))
+
+
+def plan(snapshot, now):
+    """Decide fixes and reports from a snapshot {issues, prs, branches}."""
+    issues = {i["number"]: i for i in snapshot["issues"]}
+    prs = snapshot["prs"]
+    things = {**{p["number"]: p for p in prs}, **issues}
+    out = Plan()
+    registry = snapshot.get("registry")
+    closers = snapshot.get("closers", {})
+
+    running = [i for i in issues.values() if "phase:running" in labels(i)]
+    if len(running) != 1:
+        out.report(None, f"`phase:running` is on {len(running)} issues ({refs(sorted(i['number'] for i in running)) or 'none'}); exactly one is expected", kind="phase")
+    for issue in running:
+        if "plan:phase" not in labels(issue) or issue["state"] != "OPEN":
+            out.report(issue["number"], "`phase:running` must be on an open `plan:phase` issue", kind="phase")
+    # Only a valid marker supplies the milestone for dependency-driven status
+    # edits; otherwise those edits are suppressed and everything else goes on.
+    milestone = None
+    if len(running) == 1:
+        phase = running[0]
+        if not phase.get("milestone"):
+            out.report(phase["number"], "the running phase has no milestone", kind="phase")
+        elif "plan:phase" in labels(phase) and phase["state"] == "OPEN":
+            milestone = phase["milestone"]["title"]
+    if milestone is None:
+        out.report(None, "no valid running milestone, so no dependency-driven status changes were made", kind="phase")
+    out.milestone = milestone
+
+    open_prs = [p for p in prs if p["state"] == "OPEN"]
+    closed_by_open_pr = {n for pr in open_prs for n in linked_issues(pr)}
+
+    for number in sorted(issues):
+        issue = issues[number]
+        names = labels(issue)
+        status = prefixed(issue, "status:")
+        kinds = prefixed(issue, "plan:")
+
+        if issue["state"] != "OPEN":
+            if status:
+                out.fix("issue", number, f"closed issue keeps {', '.join(status)}", remove=status)
+            continue
+        if not kinds:
+            continue
+        if len(kinds) > 1:
+            out.report(number, f"has {len(kinds)} `plan:` labels ({', '.join(kinds)}); exactly one is expected")
+        if "plan:phase" in names:
+            continue
+        agents = prefixed(issue, "agent:")
+        if len(agents) != 1:
+            out.report(number, f"has {len(agents)} `agent:` labels; exactly one is expected")
+        if not issue.get("milestone"):
+            out.report(number, "open plan item has no milestone")
+        # Report-only rules apply to every open plan item, whatever its
+        # milestone, status or dependencies; automatic status edits only to
+        # items in the running milestone whose status is decidable.
+        in_running = (milestone is not None and bool(issue.get("milestone"))
+                      and issue["milestone"]["title"] == milestone)
+
+        undecidable = False
+        if len(status) > 1:
+            out.report(number, f"has {len(status)} status labels ({', '.join(status)}); exactly one is expected")
+            undecidable = True
+        deps = dependencies(issue.get("body"))
+        unknown = [d for d in deps if d not in issues]
+        if unknown:
+            out.report(number, f"depends on {refs(unknown)}, which is not an issue in this repository")
+            undecidable = True
+        if number in deps:
+            out.report(number, "depends on itself")
+            undecidable = True
+        known_deps = [d for d in deps if d in issues and d != number]
+        open_deps = [d for d in known_deps if issues[d]["state"] == "OPEN"]
+
+        block, still_open = None, []
+        if "status:blocked" in status:
+            block = out.blocks[number] = current_block(issue, issues, registry)
+            still_open = [n for n in block["until"] if n not in things or things[n]["state"] == "OPEN"]
+            missing = [n for n in block["until"] if n not in things and n not in unknown]
+            if missing:
+                out.report(number, f"its block waits for {refs(missing)}, which is no issue or pull request in this repository")
+
+        claimed = "status:in-progress" in status
+        if claimed and open_deps:
+            out.report(number, f"claimed, but {refs(open_deps)} still open: should the claimant wait?")
+        if claimed and number not in closed_by_open_pr:
+            seen = last_activity(issue)
+            if seen is None or now - seen > STALE_CLAIM:
+                age = "no activity on record" if seen is None else f"last activity {seen:%Y-%m-%d %H:%M} UTC"
+                out.report(number, f"claimed, but no open pull request and {age}: is the claim stale?")
+
+        # The unblock step: only for a decidable status in the running milestone.
+        if undecidable or not in_running:
+            continue
+        current = status[0] if status else None
+        # Without the registry no answer can count, and without the block's comment
+        # id no proposal can name it: then the owner releases a design block.
+        shakes = current == "status:blocked" and block["kind"] == "design" and registry and block["id"]
+        if open_deps:
+            if current in (None, "status:ready"):
+                out.fix("issue", number, f"{current or 'no status'} but {refs(open_deps)} still open",
+                        add=["status:blocked"], remove=[current] if current else [],
+                        comment=dependency_comment(open_deps))
+                out.blocks[number] = {"kind": "dependency", "by": "janitor", "until": open_deps, "recorded": True,
+                                      "since": now, "comment": None, "reason": f"waits for {refs(open_deps)}"}
+            elif shakes:
+                # A proposal that no longer holds is withdrawn even now (an item can be in
+                # both `Depends on` and `until`); nothing else until the dependencies close.
+                shake = block["handshake"] = handshake(block, things, issues, prs, closers, registry, now, hold=True)
+                for why, text in shake.pop("posts"):
+                    out.fix("issue", number, why, comment=text)
+        elif current is None:
+            out.fix("issue", number, "no status; all dependencies closed", add=["status:ready"])
+        elif current == "status:blocked":
+            if block["kind"] == "dependency" and not still_open:
+                closed = deps + [n for n in block["until"] if n not in deps]
+                out.fix("issue", number, f"dependencies {refs(closed)} closed", add=["status:ready"], remove=["status:blocked"])
+                del out.blocks[number]
+            elif block["kind"] is None:
+                out.report(number, "blocked, all dependencies closed, but no janitor dependency-block comment, `Block:` record or initial label history shows that dependencies were the only reason: decide whether it can go on")
+            elif shakes:
+                shake = handshake(block, things, issues, prs, closers, registry, now)
+                for why, text in shake.pop("posts"):
+                    out.fix("issue", number, why, comment=text)
+                if shake["release"]:
+                    out.fix("issue", number, shake["release"], add=["status:ready"], remove=["status:blocked"])
+                    out.releases[number] = (block["id"], shake["acked"])
+                    del out.blocks[number]
+                else:
+                    block["handshake"] = shake
+            elif block["kind"] == "owner" and owner_released(block, registry):
+                out.fix("issue", number, "released by the owner's `Unblock-ack:`", add=["status:ready"], remove=["status:blocked"])
+                out.releases[number] = (block["id"], None)
+                del out.blocks[number]
+
+    for pr in sorted(prs, key=lambda p: p["number"]):
+        review = prefixed(pr, "review:")
+        n = pr["number"]
+        if pr["state"] != "OPEN":
+            if review:
+                out.fix("pr", n, f"{pr['state'].lower()} pull request keeps {', '.join(review)}", remove=review)
+            continue
+        base, head = pr.get("baseRefName"), pr.get("headRefName")
+        if base != "dev":
+            if not (base == "main" and head == "dev"):
+                out.report(n, f"targets {base} from {head}; pull requests go into dev, and only dev → main may target main", pr=True)
+            continue
+        if not review and waits_for_checks(pr, now):
+            pass  # the builder sets review:needed once the checks are green (pipeline/jobs/builder.md)
+        elif len(review) != 1:
+            out.report(n, f"open pull request into dev has {len(review)} `review:` labels; exactly one is expected", pr=True)
+        if not IMPLEMENTED_BY.search(pr.get("body") or ""):
+            out.report(n, "has no `Implemented-by:` line, so the reviewer will not review it", pr=True)
+        elif review == ["review:needed"]:
+            try:
+                locks["implementer"](pr["body"])  # as ci/pipeline-review-queue reads it
+            except ValueError as error:
+                out.report(n, f"not reviewable without one plain `Implemented-by: <vendor>` line: {error}", pr=True)
+        for number in CLOSES.findall(pr.get("body") or ""):
+            target = issues.get(int(number))
+            if target and target["state"] != "OPEN":
+                out.report(n, f"closes #{number}, which is already closed", pr=True)
+
+    heads = {}
+    for pr in prs:
+        heads.setdefault(pr.get("headRefName"), []).append(pr)
+    for branch in sorted(snapshot.get("branches", [])):
+        if branch in ("main", "dev"):
+            continue
+        branch_prs = heads.get(branch, [])
+        if not branch_prs:
+            out.report(None, f"branch `{branch}` has no pull request")
+        elif all(p["state"] != "OPEN" for p in branch_prs):
+            out.report(None, f"branch `{branch}` has only {'/'.join(sorted({p['state'].lower() for p in branch_prs}))} pull requests ({refs(sorted(p['number'] for p in branch_prs))}); delete it?")
+    for name, record in sorted(snapshot.get("records", {}).items()):
+        if name.startswith("runs/"):
+            out.jobs.append(record)
+        elif record["state"] == "held" and now - parse_time(record["beat"]) > timedelta(hours=3):
+            out.report(None, f"lock `{name[6:]}` has had no heartbeat for over 3 hours (run {record['run']})")
+    schedule = snapshot.get("schedule")
+    check_runs(schedule, snapshot.get("records", {}), out, now)
+    out.reports += snapshot.get("reports", [])
+    out.usage_blind = [vendor for vendor, history in sorted(snapshot.get("usage_history", {}).items())
+                       if usage_unreadable(history, now)]
+    if "records" in snapshot:
+        out.reviewers_down = [vendor for vendor in locks["AI_VENDORS"]
+                              if reviewer_unavailable(snapshot["records"], vendor, now)
+                              and not reviewer_paused(schedule, vendor, now)]
+    out.identity_ready = identity_ready(snapshot.get("registry"), snapshot.get("records", {}), schedule)
+    analyse_stall(snapshot, out, now)
+    return out
+
+
+def run_records(records, run):
+    """The run records of a registry run; the host in a ref is compared ignoring case."""
+    found = []
+    for name, record in records.items():
+        parts = name.split("/")
+        if parts[0] == "runs" and len(parts) == 4 and parts[1:3] == [run["job"], run["vendor"]] \
+                and parts[3].lower() == run["host"]:
+            found.append(record)
+    return found
+
+
+def held_by(lock, run):
+    """Whether this run itself holds the lease: a janitor that a builder or
+    reviewer started holds `janitor` too, and says nothing about the timer."""
+    return (lock.get("job"), lock.get("vendor"), str(lock.get("host", "")).lower()) == \
+        (run["job"], run["vendor"], run["host"])
+
+
+def same_model(vendor, expected, used):
+    """A Claude record names the full model ("claude-opus-5-5"), the registry the
+    family ("opus"); every other model is named exactly."""
+    if vendor == "claude":
+        return expected.lower() in re.split(r"[^a-z0-9]+", used.lower())
+    return used.lower() == expected.lower()
+
+
+def reviewer_paused(schedule, vendor, now):
+    """Whether the owner knows this vendor's reviewer is off: every enabled run of
+    it is paused, and no `until` has passed."""
+    runs = [run for run in (schedule or {}).get("runs", [])
+            if (run["job"], run["vendor"]) == ("reviewer", vendor) and run["enabled"]]
+    return bool(runs) and all("paused" in run and now <= run["paused"]["until"] for run in runs)
+
+
+def show_outcome(out, run, latest, outcome):
+    """Put `outcome` in the Jobs table row of the run's latest record; a run
+    without one gets a row."""
+    for index, row in enumerate(out.jobs):
+        if row is latest:
+            out.jobs[index] = dict(row, outcome=outcome)
+            return
+    out.jobs.append({"job": run["job"], "vendor": run["vendor"], "host": run["host"], "ended": "—",
+                     "outcome": outcome})
+
+
+def check_runs(schedule, records, out, now):
+    """Mark runs missed against their schedule, or paused, in the Jobs table, and
+    report records written under a model other than the registry's."""
+    for run in (schedule or {}).get("runs", []):
+        if not run["enabled"]:
+            continue
+        job, vendor, host = run["job"], run["vendor"], run["host"]
+        found = run_records(records, run)
+        expected = "script" if vendor == "script" else schedule["models"][vendor]["frontier"]
+        for record in found:
+            used = record.get("model")
+            if used and not same_model(vendor, expected, used):
+                out.reports.append(f"{job}/{vendor} on {host} ran as `{used}`, the registry says `{expected}`")
+        latest = max(found, key=lambda r: r["ended"], default=None)
+        if "paused" in run:
+            until, reason = run["paused"]["until"], run["paused"]["reason"].replace("|", "\\|")
+            show_outcome(out, run, latest, f"paused until {until:%Y-%m-%d %H:%M} UTC: {reason}")
+            if now > until:
+                out.pauses_ended.append(run)
+            continue
+        lock = records.get(f"locks/{job}-{vendor}" if job in ("builder", "reviewer") else f"locks/{job}")
+        if lock and lock.get("state") == "held" and now - parse_time(lock["beat"]) <= locks["STALE"] \
+                and held_by(lock, run):
+            continue  # running now: its record follows when it ends
+        # By its end, not its start: a run longer than its interval skips the slots it spans.
+        ended = parse_time(latest["ended"]) if latest else None
+        if not locks["missed"](run["cron"], now, ended, run["timezone"]):
+            continue
+        since = f"last run {ended:%Y-%m-%d %H:%M} UTC" if ended else "no run record"
+        out.reports.append(f"missed: {job}/{vendor} on {host} (cron `{run['cron']}`), {since}")
+        show_outcome(out, run, latest, f"{latest['outcome']}, missed" if latest else "missed")
+
+
+def usage_unknown(record):
+    return record.get("outcome") == "usage gate" and "usage unknown" in record.get("summary", "")
+
+
+def usage_unreadable(history, now):
+    """Every run of a vendor since at least 24 hours ago reported usage unknown."""
+    measured = [r for r in history if r.get("outcome") not in NEUTRAL_OUTCOMES]
+    good = max((parse_time(r["ended"]) for r in measured if not usage_unknown(r)), default=None)
+    return any(usage_unknown(r) and parse_time(r["ended"]) <= now - USAGE_BLIND
+               and (good is None or parse_time(r["ended"]) > good) for r in measured)
+
+
+def usage_history(records, listing, now):
+    """For each vendor with a latest record of "usage unknown", the records of its
+    runs back to the first measured one at least 24 hours old."""
+    cutoff, refs_of = now - USAGE_BLIND, {}
+    for name, record in listing.items():
+        if name.startswith("runs/") and record.get("vendor") in locks["AI_VENDORS"]:
+            refs_of.setdefault(record["vendor"], []).append(name)
+    found = {}
+    for vendor, names in refs_of.items():
+        # A neutral latest record hides what was measured before it: look through.
+        if not any(usage_unknown(listing[name]) or listing[name].get("outcome") in NEUTRAL_OUTCOMES
+                   for name in names):
+            continue
+        history = found[vendor] = []
+        for name in names:
+            for record in records.history(name):
+                history.append(record)
+                if record.get("outcome") not in NEUTRAL_OUTCOMES and parse_time(record["ended"]) <= cutoff:
+                    break
+    return found
+
+
+def reviewer_unavailable(records, vendor, now):
+    """docs/pipeline.md, When a reviewer is unavailable: no live lease, and the
+    latest run on any host was gated, failed, ended over two hours ago or is missing."""
+    lock = records.get(f"locks/reviewer-{vendor}")
+    if lock and lock["state"] == "held" and now - parse_time(lock["beat"]) <= locks["STALE"]:
+        return False
+    runs = [r for name, r in records.items() if name.startswith(f"runs/reviewer/{vendor}/")]
+    latest = max(runs, key=lambda r: parse_time(r["ended"]), default=None)
+    return (latest is None or latest["outcome"] in ("usage gate", "error")
+            or now - parse_time(latest["ended"]) > REVIEWER_SILENT)
+
+
+def reviewer_of(pr):
+    """The vendor whose reviewer job takes this pull request, or None."""
+    try:
+        return locks["REVIEWER_OF"][locks["implementer"](pr.get("body"))[0]]
+    except ValueError:
+        return None
+
+
+def launcher_drift(host):
+    """Differences between this host's launchers and the registry, as report lines."""
+    if not host:
+        return ["launcher drift not checked: no --host or PIPELINE_HOST"]
+    host = host.lower()
+    here = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory() as private:
+        script = here / "pipeline-install"
+        if not script.is_file():
+            # The janitor job extracts only its own scripts; take the installer
+            # from dev too, never from a working tree.
+            shown = subprocess.run(["git", "show", "origin/dev:ci/pipeline-install"], capture_output=True, text=True)
+            if shown.returncode:
+                return ["launcher drift not checked: ci/pipeline-install is not on origin/dev"]
+            script = Path(private) / "pipeline-install"
+            script.write_text(shown.stdout)
+            shutil.copy(here / "pipeline-lock", private)
+        try:
+            done = subprocess.run([sys.executable, str(script), "--host", host, "--check"],
+                                  capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return ["launcher drift not checked: ci/pipeline-install timed out"]
+    if done.returncode == 0:
+        return []
+    if done.returncode == 1:
+        return [f"launcher drift on {host}: {line}" for line in done.stdout.splitlines()]
+    error = (done.stderr.strip().splitlines() or [f"exit {done.returncode}"])[-1]
+    return [f"launcher drift not checked: {error}"]
+
+
+def followup_reports(prs, repo, now):
+    """A line for each pull request that ci/pipeline-followups, beside this file, still
+    lists more than 24 hours after its merge (docs/pipeline.md, Follow-ups).
+    `prs` are the janitor's own, for the merge times."""
+    command = Path(__file__).resolve().with_name("pipeline-followups")
+    if not command.is_file():
+        return ["follow-ups check skipped: ci/pipeline-followups is not beside the janitor"]
+    try:
+        done = subprocess.run([sys.executable, str(command), "--repo", repo],
+                              capture_output=True, text=True, timeout=120)
+        if done.returncode:
+            error = (done.stderr.strip().splitlines() or [f"exit {done.returncode}"])[-1]
+            return [f"follow-ups check failed: {error}"]
+        numbers = [entry["number"] for entry in json.loads(done.stdout)["pull_requests"]]
+    except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
+        return [f"follow-ups check failed: {type(error).__name__}: {error}"]
+    merged = {p["number"]: p.get("mergedAt") for p in prs}
+    lines = []
+    for number in numbers:
+        at = parse_time(merged[number]) if merged.get(number) else None
+        if at and now - at <= UNANSWERED_WAIT:
+            continue
+        when = f"merged {at:%Y-%m-%d %H:%M} UTC, " if at else ""
+        lines.append(f"PR #{number}: {when}review findings unanswered for more than 24 h (ci/pipeline-followups)")
+    return lines
+
+
+def identity_ready(registry, records, schedule=None):
+    """The owner's step 7 is due: identity is "verify", and the latest run record of
+    every enabled run was written under it with a verified App token. A registry
+    without runs counts every job, vendor and host with a run record; a record
+    from before "verify" has no `identity` and holds the item back."""
+    if not registry or registry["identity"] != "verify":
+        return False
+    enabled = [run for run in (schedule or {}).get("runs", []) if run["enabled"]]
+    if enabled:
+        found = [run_records(records, run) for run in enabled]
+        if not all(found):
+            return False
+        runs = [max(each, key=lambda r: r.get("ended", "")) for each in found]
+    else:
+        runs = [record for name, record in records.items() if name.startswith("runs/")]
+    return bool(runs) and all(r.get("identity") == "verify" and r.get("identity_check") == "ok" for r in runs)
+
+
+def one_line(text, width=70):
+    text = " ".join((text or "").split())
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def block_since(issue):
+    """When the block was last spoken about: the latest comment on blocking, else creation."""
+    times = [parse_time(c["createdAt"]) for c in issue.get("comments", [])
+             if c.get("createdAt") and BLOCK_WORD.search(c.get("body", ""))]
+    created = parse_time(issue["createdAt"]) if issue.get("createdAt") else None
+    return max(times) if times else created
+
+
+def first_line(body):
+    return one_line(next((line for line in body.splitlines() if line.strip()), ""))
+
+
+def block_reason(issue):
+    about = [c for c in issue.get("comments", []) if BLOCK_WORD.search(c.get("body", ""))]
+    return first_line(about[-1]["body"]) if about else "blocked, no reason on record"
+
+
+def analyse_stall(snapshot, out, now):
+    """Decide whether the pipeline has work, and who is waited for. Works on the
+    labels as they will be once the janitor's own fixes are applied."""
+    issues = {i["number"]: i for i in snapshot["issues"]}
+    all_prs = {p["number"]: p for p in snapshot["prs"]}
+    prs = [p for p in snapshot["prs"] if p["state"] == "OPEN"]
+    milestone = out.milestone
+    names = {n: labels(i) for n, i in issues.items()}
+    pr_names = {n: labels(p) for n, p in all_prs.items()}
+    for f in out.fixes:
+        table = pr_names if f["kind"] == "pr" else names
+        table[f["number"]] = (table[f["number"]] - set(f["remove"])) | set(f["add"])
+
+    def plan_item(i):
+        return (i["state"] == "OPEN" and any(n.startswith("plan:") for n in names[i["number"]])
+                and "plan:phase" not in names[i["number"]])
+
+    items_open = [i for i in issues.values() if plan_item(i)]
+    running_items = [i for i in items_open if milestone is not None and i.get("milestone")
+                     and i["milestone"]["title"] == milestone]
+    ready = [i for i in running_items if "status:ready" in names[i["number"]]]
+    review_work = [p for p in prs if p.get("baseRefName") == "dev"
+                   and pr_names[p["number"]] & {"review:needed", "review:changes"}]
+
+    open_pr_for = {}
+    for p in prs:
+        for number in linked_issues(p):
+            open_pr_for.setdefault(number, []).append(p)
+    fresh = []
+    for i in items_open:
+        if "status:in-progress" not in names[i["number"]]:
+            continue
+        times = [last_activity(i)] + [parse_time(c["committedDate"]) for p in open_pr_for.get(i["number"], [])
+                                      for c in p.get("commits", []) if c.get("committedDate")]
+        seen = max((t for t in times if t), default=None)
+        if seen is not None and now - seen <= STALE_CLAIM:
+            fresh.append(i)
+    # A release proposal waits for a vendor's builder, which answers it on its next run.
+    awaited = [n for n, b in out.blocks.items() if b.get("handshake", {}).get("pending")]
+    stalled = not ready and not review_work and not fresh and not awaited
+
+    owner = []
+    taken = set()
+
+    def add(number, kind, reason, since=None, comment=None):
+        if number is not None:
+            if number in taken:
+                return
+            taken.add(number)
+        owner.append({"number": number, "kind": kind, "reason": one_line(reason, 120), "since": since,
+                      "comment": comment})
+
+    def created(thing):
+        return parse_time(thing["createdAt"]) if thing and thing.get("createdAt") else None
+
+    def is_open(n):
+        thing = issues.get(n) or all_prs.get(n)
+        return thing is None or thing["state"] == "OPEN"
+
+    # An item that waits for other items is no owner item; the root of the
+    # chain is, if it waits on the owner. So walk from the running items to
+    # everything open they wait for, and list a blocked item only if nothing
+    # its block names is still open.
+    relevant, todo = set(), [i["number"] for i in running_items]
+    while todo:
+        n = todo.pop()
+        if n in relevant:
+            continue
+        relevant.add(n)
+        waits = dependencies(issues[n].get("body")) + out.blocks.get(n, {"until": []})["until"]
+        todo += [d for d in waits if d in issues and d != n and plan_item(issues[d])]
+    for n in sorted(relevant & set(out.blocks)):
+        block = out.blocks[n]
+        if block["kind"] is None:
+            add(n, "unrecorded", block["reason"], block["since"], block["comment"])
+            continue
+        waits = list(block["until"])
+        if block["kind"] in ("dependency", "design"):
+            waits += [d for d in dependencies(issues[n].get("body")) if d in issues and d != n]
+        if any(is_open(d) for d in waits):
+            continue
+        if "handshake" in block:
+            # The handshake decides: a vendor's answer is awaited, or the owner's.
+            if block["handshake"]["owner"]:
+                add(n, "blocked", block["handshake"]["owner"], block["since"], block["comment"])
+            continue
+        done = f"{refs(block['until'])} closed, release it: " if block["kind"] == "design" else ""
+        add(n, "blocked", done + block["reason"], block["since"], block["comment"])
+    phase_texts = [text for _, text, kind in out.human_items if kind == "phase"]
+    for number, text, kind in out.human_items:
+        if kind == "needs-human":
+            add(number, kind, text, created(issues.get(number)) or created(all_prs.get(number)))
+    if phase_texts:
+        add(None, "phase", "`phase:running` missing or invalid: " + phase_texts[0])
+    elif milestone is not None and not running_items:
+        phase = next(i for i in issues.values() if "phase:running" in labels(i))
+        add(phase["number"], "phase-finished",
+            f"no open plan items left in {milestone}: the next phase is yours to start", created(phase))
+
+    for i in sorted(issues.values(), key=lambda i: i["number"]):
+        if i["state"] == "OPEN" and "question" in names[i["number"]]:
+            add(i["number"], "question", "open question", created(i))
+    for p in sorted(prs, key=lambda p: p["number"]):
+        n = p["number"]
+        if p.get("baseRefName") == "main" and p.get("headRefName") == "dev":
+            add(n, "merge-to-main", "dev → main: only you merge it", created(p))
+        elif "review:owner" in pr_names[n]:
+            add(n, "owner-review", "review:owner: only you merge it", created(p))
+        elif "review:needed" in pr_names[n]:
+            comments = p.get("comments", [])
+            marks = [k for k, c in enumerate(comments) if (c.get("body") or "").startswith("Reviewer-unavailable:")]
+            if marks and not any(re.search(r"^\W*Review-by:", c.get("body") or "", re.M) for c in comments[marks[-1]:]):
+                first = comments[marks[-1]]["body"].splitlines()[0].split(":", 1)[1].strip()
+                add(n, "reviewer-unavailable", first or "the other vendor's reviewer is unavailable", created(p))
+
+    # One item for all of them: one each would bury the rest of the list.
+    unanswered = sorted(((created(i), i["number"]) for i in issues.values()
+                         if i["state"] == "OPEN" and "followup" in names[i["number"]] and created(i)))
+    if unanswered and now - unanswered[0][0] >= FOLLOWUPS_WAIT:
+        add(None, "followups", f"{len(unanswered)} follow-ups issue{'' if len(unanswered) == 1 else 's'} "
+            f"without an answer, oldest #{unanswered[0][1]}", unanswered[0][0])
+
+    waited_for = {reviewer_of(p) for p in prs if p.get("baseRefName") == "dev" and "review:needed" in pr_names[p["number"]]}
+    for vendor in out.reviewers_down:
+        if vendor in waited_for:
+            add(None, "reviewer-unavailable", f"reviewer {vendor} unavailable, and pull requests wait for it")
+
+    for run in out.pauses_ended:
+        add(None, "pause-ended", f"{run['job']}/{run['vendor']} on {run['host']}: the pause until "
+            f"{run['paused']['until']:%Y-%m-%d %H:%M} UTC has ended; resume it or set a new `until`")
+
+    for vendor in out.usage_blind:
+        add(None, "usage-unreadable", f"usage of {vendor} cannot be read")
+
+    if out.identity_ready:
+        add(None, "identity-app", "ready for identity `app`: every run has verified its App token; "
+            "set identity and app_since (docs/pipeline.md, the owner's step 7)")
+
+    state = "running"
+    if stalled:
+        state = "stalled-owner"
+        # Unanswered follow-ups are no reason for a stall, so they don't hide an unknown one.
+        if all(o["kind"] == "followups" for o in owner) and running_items:
+            state = "stalled-unknown"
+            listing = ", ".join(
+                f"#{i['number']} ({' '.join(sorted(x for x in names[i['number']] if x.startswith(('status:', 'agent:')))) or 'no labels'})"
+                for i in sorted(running_items, key=lambda i: i["number"]))
+            add(None, "stalled-unknown", f"stalled with no owner item; open plan items: {listing}")
+    owner.sort(key=lambda o: (o["since"] or now, o["number"] or 0, o["kind"]))
+    out.stall = {"stalled": stalled, "state": state,
+                 "owner_items": [{"number": o["number"], "kind": o["kind"], "reason": o["reason"]} for o in owner]}
+    out.owner_all = owner
+    blocked_running = [i for i in running_items if "status:blocked" in names[i["number"]]]
+    ages = [now - out.blocks[i["number"]]["since"] for i in blocked_running if out.blocks[i["number"]]["since"]]
+    out.counts = {"ready": len(ready),
+                  "in-progress": sum("status:in-progress" in names[i["number"]] for i in running_items),
+                  "blocked": len(blocked_running), "oldest_block": max(ages) if ages else None}
+
+
+def digest(owner):
+    """The owner items as sorted keys: number and kind, or kind and text for an
+    item without a number (the text of `phase`, `stalled-unknown` and `followups`
+    varies, so only their kind counts)."""
+    keys = []
+    for o in owner:
+        if o["number"] is not None:
+            keys.append(f"#{o['number']}:{o['kind']}")
+        elif o["kind"] in ("phase", "stalled-unknown", "followups"):
+            keys.append(o["kind"])
+        else:
+            keys.append(f"{o['kind']}:{o['reason']}")
+    return sorted(set(keys))
+
+
+def read_notify(body):
+    """The stored {"state","digest","at"} of a status issue body, or None."""
+    match = NOTIFY_LINE.search(body or "")
+    try:
+        data = json.loads(match.group(1)) if match else None
+        if (isinstance(data, dict) and isinstance(data.get("digest"), list)
+                and data.get("state") in ("running", *STALLED)):
+            if data.get("at"):
+                parse_time(data["at"])
+            return data
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def notify_decision(prev, state, keys, now):
+    """Which notification rule (1-4) fires, if any, and the state to store."""
+    prev_state = prev["state"] if prev else None
+    prev_keys = sorted(prev["digest"]) if prev else []
+    at = parse_time(prev["at"]) if prev and prev.get("at") else None
+    rule = None
+    if state in STALLED:
+        if prev_state not in STALLED:
+            rule = 1
+        elif keys != prev_keys:
+            rule = 2
+        elif at is None or now - at > REMIND:
+            rule = 3
+    elif set(keys) - set(prev_keys):
+        rule = 4
+    stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if rule else (prev or {}).get("at")
+    return rule, {"state": state, "digest": keys, "at": stamp}
+
+
+def notify_line(login, rule, state, items):
+    """One line under NOTIFY_MAX characters: the mention, the wording, then as many items as fit."""
+    if rule == 4:
+        prefix = f"@{login} tiling-mac: {len(items)} new need you"
+    elif state == "stalled-unknown":
+        prefix = f"@{login} tiling-mac stalled, cause unknown: {len(items)} need you"
+    else:
+        prefix = f"@{login} tiling-mac stalled: {len(items)} need you"
+    # The `followups` text ends with the oldest issue's number, so it needs more room.
+    texts = [f"#{o['number']} {one_line(o['reason'], 50)}" if o["number"] is not None
+             else one_line(o["reason"], 60 if o["kind"] == "followups" else 50) for o in items]
+    shown = []
+    for text in texts:
+        more = ", …" if len(shown) + 1 < len(texts) else ""
+        if len(f"{prefix} ({', '.join(shown + [text])}{more})") >= NOTIFY_MAX:
+            break
+        shown.append(text)
+    if not shown:
+        return prefix[:NOTIFY_MAX - 1]
+    return f"{prefix} ({', '.join(shown)}{', …' if len(shown) < len(texts) else ''})"
+
+
+def hidden_line(stored):
+    text = json.dumps(stored, separators=(",", ":")).replace("--", "-\\u002d")
+    return f"<!-- pipeline-notify: {text} -->"
+
+
+def age(delta):
+    hours = int(delta.total_seconds() // 3600)
+    return f"{hours // 24} d" if hours >= 24 else f"{hours} h"
+
+
+def status_body(result, stored):
+    stall, counts = result.stall, result.counts
+    heading = {"running": "Running", "stalled-owner": "Stalled, waiting on the owner",
+               "stalled-unknown": "Stalled, cause unknown"}[stall["state"]]
+    lines = [f"**{heading}** (run {result.now:%Y-%m-%d %H:%M} UTC)", ""]
+    if stall["state"] == "stalled-unknown":
+        lines += ["No rule names the cause: this is a defect in the rules or in the labels.", ""]
+    lines += ["## Waiting on the owner", ""]
+    for item in result.owner_all:
+        who = f"#{item['number']} " if item["number"] is not None else ""
+        link = f" ([comment]({item['comment']}))" if item["comment"] else ""
+        lines.append(f"- [ ] {who}({item['kind']}) {item['reason']}{link}")
+    if not stall["owner_items"]:
+        lines.append("- nothing")
+    oldest = f", oldest block {age(counts['oldest_block'])}" if counts["oldest_block"] is not None else ""
+    lines += ["", "## Counts", "",
+              f"Running milestone: {counts['ready']} ready, {counts['in-progress']} in progress, {counts['blocked']} blocked{oldest}.",
+              "", "## Jobs", "", "| Job | Vendor | Host | Last run (UTC) | Outcome |",
+              "| --- | --- | --- | --- | --- |"]
+    for job in result.jobs:
+        lines.append("| {job} | {vendor} | {host} | {ended} | {outcome} |".format(**job))
+    if result.reports:
+        lines += ["", *[f"- {one_line(line, 200)}" for line in result.reports]]
+    lines += ["", hidden_line(stored)]
+    return "\n".join(lines) + "\n"
+
+
+def status_issue(snapshot):
+    found = [i for i in snapshot["issues"] if i["state"] == "OPEN" and STATUS_LABEL in labels(i)]
+    return min(found, key=lambda i: i["number"]) if found else None
+
+
+def decide(result, snapshot, now, owner):
+    """Fill in result.notify and result.stored; `owner` returns the owner's login."""
+    result.status = status_issue(snapshot)
+    result.now = now
+    prev = read_notify(result.status.get("body")) if result.status else None
+    rule, result.stored = notify_decision(prev, result.stall["state"], digest(result.owner_all), now)
+    result.notify = None
+    if rule:
+        items = result.owner_all
+        if rule == 4:
+            old = set(prev["digest"]) if prev else set()
+            items = [o for o in items if digest([o])[0] not in old]
+        result.notify = notify_line(owner(), rule, result.stall["state"], items)
+    registry = snapshot.get("registry")
+    result.push = result.notify is not None and not (registry and locks["app_writes"](registry, now))
+
+
+def render(result, applied):
+    lines = [f"# Janitor report ({'applied' if applied else 'dry run'})", ""]
+    lines.append(f"## {'Fixed' if applied else 'Would fix'} ({len(result.fixes)})")
+    for f in result.fixes:
+        change = [f"−{name}" for name in f["remove"]] + [f"+{name}" for name in f["add"]]
+        extra = ", with a comment" if f["comment"] and change else ""
+        change = " ".join(change) or "comment"
+        lines.append(f"- {'PR ' if f['kind'] == 'pr' else ''}#{f['number']}: {change} ({f['why']}{extra})")
+    if not result.fixes:
+        lines.append("- nothing")
+    lines += ["", f"## Needs a human ({len(result.human)})"]
+    lines += [f"- {text}" for text in result.human] or ["- nothing"]
+    if result.stall:
+        lines += ["", f"## Stall ({result.stall['state']})"]
+        for item in result.stall["owner_items"]:
+            who = f"#{item['number']} " if item["number"] is not None else ""
+            lines.append(f"- {who}({item['kind']}) {item['reason']}")
+        if not result.stall["owner_items"]:
+            lines.append("- no owner items")
+        if result.notify:
+            lines.append(f"Notify: {result.notify}")
+            if not result.push:
+                lines.append("Push: no, the App's mention notifies the owner")
+        lines += [f"Status issue: {note}" for note in result.status_notes]
+    if result.reports:
+        lines += ["", f"## Runs ({len(result.reports)})"]
+        lines += [f"- {line}" for line in result.reports]
+    return "\n".join(lines) + "\n"
+
+
+def gh(*args):
+    done = subprocess.run(["gh", *args], check=True, capture_output=True, text=True)
+    return done.stdout
+
+
+def load():
+    issues = json.loads(gh("issue", "list", "--state", "all", "--limit", "1000", "--json",
+                           "number,state,title,labels,milestone,body,comments,createdAt,closedAt"))
+    closed = {i["number"] for i in issues if i["state"] == "CLOSED"}
+    for issue in issues:
+        # Only request history once all dependencies could be satisfied.
+        if (issue["state"] == "OPEN" and issue["comments"] == []
+                and prefixed(issue, "plan:") == ["plan:implementation"]
+                and prefixed(issue, "status:") == ["status:blocked"]
+                and dependencies(issue["body"]) and closed.issuperset(dependencies(issue["body"]))):
+            endpoint = "repos/{owner}/{repo}/issues/%d/events" % issue["number"]
+            pages = json.loads(gh("api", "--paginate", "--slurp", endpoint))
+            issue["events"] = [event for page in pages for event in page]
+        # A record counts from its author, with the login REST gives (an App's
+        # ends in [bot], GraphQL's does not), and from its place in the history.
+        if (issue["state"] == "OPEN" and "status:blocked" in labels(issue) and prefixed(issue, "plan:")
+                and any(BLOCK_LINE.search(c.get("body") or "") for c in issue["comments"])):
+            endpoint = "repos/{owner}/{repo}/issues/%d/timeline" % issue["number"]
+            pages = json.loads(gh("api", "--paginate", "--slurp", endpoint))
+            issue["timeline"] = [event for page in pages for event in page]
+    prs = json.loads(gh("pr", "list", "--state", "all", "--limit", "1000", "--json",
+                        "number,state,baseRefName,headRefName,labels,body,createdAt,closedAt,mergedAt,mergeCommit,comments,isCrossRepository"))
+    # Listing commits also expands their authors, exceeding GitHub's GraphQL
+    # node limit. Only the stall check needs commit dates for claims.
+    claimed = {i["number"] for i in issues if i["state"] == "OPEN" and "status:in-progress" in labels(i)}
+    for pr in prs:
+        if pr["state"] == "OPEN" and linked_issues(pr) & claimed:
+            endpoint = "repos/{owner}/{repo}/pulls/%d/commits" % pr["number"]
+            pages = json.loads(gh("api", "--paginate", "--slurp", endpoint))
+            pr["commits"] = [{"committedDate": c["commit"]["committer"]["date"]}
+                             for page in pages for c in page]
+    branches = gh("api", "--paginate", "repos/{owner}/{repo}/branches", "--jq", ".[].name").split()
+    return {"issues": issues, "prs": prs, "branches": branches}
+
+
+# The latest close of an issue and what closed it: a pull request or a commit (REST
+# timelines name neither when a pull request's merge closes an issue).
+CLOSER_QUERY = """query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) { nameWithOwner issue(number: $number) {
+    timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) { nodes { ... on ClosedEvent {
+      closer { __typename ... on PullRequest { number repository { nameWithOwner } } ... on Commit { oid } } } } } } } }"""
+
+
+def closer_of(data):
+    """{"pr": n} or {"commit": sha} from a CLOSER_QUERY answer; None if the latest close
+    names neither, or names a pull request of another repository."""
+    repository = data["data"]["repository"]
+    nodes = repository["issue"]["timelineItems"]["nodes"]
+    closer = (nodes[-1].get("closer") or {}) if nodes else {}
+    kind = closer.get("__typename")
+    if kind == "PullRequest" and closer["repository"]["nameWithOwner"] == repository["nameWithOwner"]:
+        return {"pr": closer["number"]}
+    return {"commit": closer["oid"]} if kind == "Commit" else None
+
+
+def load_closers(snapshot):
+    """For every closed issue named in the `until` of a `design` block, what closed it
+    last: {"pr": n}, {"commit": sha}, or None (by hand, or nothing on record)."""
+    issues = {i["number"]: i for i in snapshot["issues"]}
+    wanted = set()
+    for issue in snapshot["issues"]:
+        found = recorded_block(issue, snapshot["registry"]) if "timeline" in issue else None
+        if found and found["kind"] == "design":
+            wanted |= {n for n in found["until"] if n in issues and issues[n]["state"] == "CLOSED"}
+    closers = {}
+    for n in sorted(wanted):
+        data = json.loads(gh("api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}", "-F", f"number={n}",
+                             "-f", f"query={CLOSER_QUERY}"))
+        closers[n] = closer_of(data)
+    return closers
+
+
+def apply(result, write, original_labels, replan):
+    """Make the fixes. `replan()` plans again from freshly read evidence: a release by
+    a record (`result.releases`) is made only if that plan still makes it, for the same
+    block and proposal, since the comments, the `until` items or their closers may have
+    changed since the snapshot without any label changing."""
+    for f in result.fixes:
+        edit = ["pr" if f["kind"] == "pr" else "issue", "edit", str(f["number"])]
+        for name in f["add"]:
+            edit += ["--add-label", name]
+        for name in f["remove"]:
+            edit += ["--remove-label", name]
+        live = json.loads(gh(edit[0], "view", edit[2], "--json", "labels"))
+        previous = original_labels[f["number"]]
+        if labels(live) != previous:
+            raise RuntimeError(f"labels changed on #{edit[2]}, rerun the janitor")
+        if f["kind"] == "issue" and f["number"] in result.releases and "status:ready" in f["add"]:
+            if replan().releases.get(f["number"]) != result.releases[f["number"]]:
+                raise RuntimeError(f"the release of #{f['number']} no longer holds on a second read, rerun the janitor")
+        if f["add"] or f["remove"]:
+            write(*edit)
+        if f["comment"]:
+            write("issue", "comment", str(f["number"]), "--body", f["comment"])
+
+
+def apply_status(result, write):
+    """Create the status issue if it is missing, post the mention, rewrite the body.
+    The comment goes first: if it fails the body keeps the old state, so the next run tries again."""
+    existing = result.status
+    if existing:
+        number = existing["number"]
+    else:
+        write("label", "create", STATUS_LABEL, "--force", "--color", "ededed",
+           "--description", "The janitor's pipeline status; never a plan item")
+        unset = {"state": "running", "digest": [], "at": None}
+        url = write("issue", "create", "--title", STATUS_TITLE, "--label", STATUS_LABEL,
+                 "--body", status_body(result, unset)).strip()
+        number = int(url.rstrip("/").rsplit("/", 1)[1])
+        try:
+            write("issue", "pin", str(number))
+        except subprocess.CalledProcessError as error:
+            result.status_notes.append(f"#{number} created but not pinned ({error.stderr.strip() or 'refused'}): pin it yourself")
+        else:
+            result.status_notes.append(f"#{number} created and pinned")
+    if result.notify:
+        write("issue", "comment", str(number), "--body", result.notify)
+    write("issue", "edit", str(number), "--body", status_body(result, result.stored))
+
+
+def owner_login(repo):
+    if repo:
+        return repo.split("/")[0]
+    return gh("repo", "view", "--json", "owner", "--jq", ".owner.login").strip()
+
+
+def as_json(result, applied):
+    def hours(since):
+        return int((result.now - since).total_seconds() // 3600)
+
+    def proposal(block):
+        found = block.get("handshake", {}).get("proposal")
+        return {"id": found["id"], "confirm": found["confirm"], "age": hours(found["since"])} if found else None
+
+    blocks = [{"number": n, "kind": b["kind"], "by": b["by"], "until": b["until"],
+               "age": hours(b["since"]) if b["since"] else None, "recorded": b["recorded"],
+               "comment": b["comment"], "proposal": proposal(b)} for n, b in sorted(result.blocks.items())]
+    return json.dumps({"applied": applied, "fixes": result.fixes, "needs_human": result.human,
+                       "blocks": blocks, "stall": result.stall, "notify": result.notify, "push": result.push,
+                       "status_issue": result.status_notes, "reports": result.reports}, indent=2, ensure_ascii=False) + "\n"
+
+
+def paused():
+    items = json.loads(gh("issue", "list", "--label", STATUS_LABEL, "--state", "open", "--json", "labels"))
+    return any("pipeline:paused" in labels(item) for item in items)
+
+
+def execute(args, records, lease):
+    now = parse_time(args.now) if args.now else datetime.now(timezone.utc)
+    listing, registry = records.listing(), records.identity.registry()
+
+    def read():
+        found = dict(load(), records=listing, registry=registry)
+        found["closers"] = load_closers(found)
+        return found
+
+    snapshot = read()
+    snapshot["reports"] = launcher_drift(args.host or os.environ.get("PIPELINE_HOST"))
+    repo = os.environ.get("GH_REPO") or gh("repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner").strip()
+    snapshot["reports"] += followup_reports(snapshot["prs"], repo, now)
+    try:
+        snapshot["schedule"] = locks["parse_schedule"](records.identity.text)
+    except locks["RegistryError"] as error:
+        snapshot["reports"].append(f"runs not checked: {error}")
+    snapshot["usage_history"] = usage_history(records, listing, now)
+    result = plan(snapshot, now)
+    decide(result, snapshot, now, lambda: args.owner or owner_login(args.repo))
+    if args.apply:
+        def write(*command):
+            lease.beat()
+            return gh(*command)
+
+        original = {item["number"]: labels(item) for item in snapshot["issues"] + snapshot["prs"]}
+        apply(result, write, original, lambda: plan(read(), now))
+        apply_status(result, write)
+    sys.stdout.write(as_json(result, args.apply) if args.json else render(result, args.apply))
+    return 0
+
+
+def terminated(number, frame):
+    signal.signal(number, signal.SIG_IGN)  # the release runs to the end
+    sys.exit(128 + number)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--repo", help="OWNER/NAME; defaults to the repository of the current directory")
+    parser.add_argument("--apply", action="store_true", help="make the fixes, not only report them")
+    parser.add_argument("--json", action="store_true", help="print the result as JSON, with `blocks`, `stall` and `notify`")
+    parser.add_argument("--owner", help="who to mention; defaults to the owner of the repository")
+    parser.add_argument("--now", help="the current time, ISO 8601 (for tests)")
+    parser.add_argument("--host", help="whose launchers to check for drift; defaults to PIPELINE_HOST")
+    parser.add_argument("--wait", type=int, default=300, help="maximum seconds to wait for the janitor lock")
+    args = parser.parse_args(argv)
+    if not 0 <= args.wait <= 300:
+        parser.error("--wait must be between 0 and 300")
+    if args.repo:
+        os.environ["GH_REPO"] = args.repo
+    try:
+        records = locks["Records"]()
+        if not args.apply:
+            return execute(args, records, None)
+        if paused():
+            print("janitor: pipeline paused")
+            return 0
+        # A builder can invoke the janitor repeatedly. Each acquisition needs
+        # a distinct run id, even when the caller exports its own PIPELINE_RUN.
+        owner = locks["identity"]("janitor", uuid.uuid4().hex)
+        lease = locks["Lease"](records, "janitor", owner)
+        # pipeline-run, or the service manager, ends a run with SIGTERM.
+        signal.signal(signal.SIGTERM, terminated)
+        lease.wait(args.wait)
+        try:
+            if paused():
+                print("janitor: pipeline paused")
+                return 0
+            return execute(args, records, lease)
+        finally:
+            if not lease.lost:
+                lease.release()
+    except locks["Busy"]:
+        print("janitor: busy", file=sys.stderr)
+        return 4
+    except locks["Lost"] as error:
+        print(f"janitor: lost lock: {error}", file=sys.stderr)
+        return 3
+    except RuntimeError as error:
+        print(f"janitor: {error}", file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as error:
+        sys.stderr.write(f"janitor: {' '.join(error.cmd)} failed: {error.stderr}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

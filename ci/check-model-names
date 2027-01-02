@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Model ids named in the pipeline's documents must be models of the registry.
+
+    ci/check-model-names [ROOT]
+
+Checks AGENTS.md, docs/pipeline.md, docs/review.md and pipeline/jobs/*.md under
+ROOT (default: the repository this script is in). The registry is
+pipeline/registry.toml under ROOT. The models are every string value of its
+[models.<vendor>] tables except the reasoning effort.
+
+What counts as a model id in a document (matched on each line, case-sensitive):
+- `gpt-` followed by a digit, then letters, digits, `-` and dotted parts, such as
+  gpt-6.3-astra;
+- `claude-` followed by a family name (opus, sonnet, haiku, fable), a digit, or
+  any lower-case word and a digit, such as claude-opus-5-6, claude-instant-1 or
+  claude-mythos-1. The word `at` is excluded, so the schedule text
+  claude-at-00-20-and-40-gpt-at-20 is not a model id.
+An id must not be preceded by a letter, digit, `_` or `-`, so lock names such as
+builder-claude and anchors such as #reviewer-steps do not
+count. Every other word is ignored.
+
+A checked document that is missing is an error, not skipped: the check names it
+on stderr and exits 1.
+
+Prints `file:line: model id 'NAME' is not in pipeline/registry.toml` for each
+finding. Exit 0 when clean; 1 on findings or when the registry cannot be read.
+"""
+
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REGISTRY = Path("pipeline") / "registry.toml"
+DOCUMENTS = ("AGENTS.md", "docs/pipeline.md", "docs/review.md")
+MODEL_ID = re.compile(
+    r"(?<![\w-])(gpt-\d[\w-]*(?:\.\w[\w-]*)*"
+    r"|claude-(?:opus|sonnet|haiku|fable|\d|(?!at-)[a-z]+-\d)[\w-]*(?:\.\w[\w-]*)*)"
+)
+
+
+class RegistryError(Exception):
+    """The registry cannot be read, so no document can be checked against it."""
+
+
+class DocumentError(Exception):
+    """A checked document is missing, so the check cannot be complete."""
+
+
+def registry_models(root):
+    """Every model id of pipeline/registry.toml's [models] tables."""
+    try:
+        data = tomllib.loads((root / REGISTRY).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise RegistryError(f"{REGISTRY}: cannot read the registry: {error}") from error
+    models = set()
+    for vendor, keys in data.get("models", {}).items():
+        if not isinstance(keys, dict):
+            raise RegistryError(f"{REGISTRY}: [models.{vendor}] must be a table")
+        for key, value in keys.items():
+            if key != "reasoning" and isinstance(value, str):
+                models.add(value)
+    return models
+
+
+def documents(root):
+    """The checked files, relative to root; a missing one is a DocumentError."""
+    for name in DOCUMENTS:
+        if not (root / name).is_file():
+            raise DocumentError(f"{name}: checked document is missing")
+    found = [Path(name) for name in DOCUMENTS]
+    found += sorted(Path(path.relative_to(root)) for path in (root / "pipeline" / "jobs").glob("*.md"))
+    return found
+
+
+def findings(root):
+    """(file, line number, model id) for every model id that is not in the registry."""
+    known = registry_models(root)
+    found = []
+    for name in documents(root):
+        for number, line in enumerate((root / name).read_text(encoding="utf-8").splitlines(), 1):
+            for match in MODEL_ID.finditer(line):
+                if match.group(1) not in known:
+                    found.append((name.as_posix(), number, match.group(1)))
+    return found
+
+
+def main(argv):
+    if len(argv) > 2:
+        print("usage: ci/check-model-names [ROOT]", file=sys.stderr)
+        return 1
+    root = Path(argv[1]).resolve() if len(argv) == 2 else ROOT
+    try:
+        problems = findings(root)
+    except (RegistryError, DocumentError, OSError, UnicodeDecodeError) as error:
+        print(f"check-model-names: {error}", file=sys.stderr)
+        return 1
+    for name, number, model in problems:
+        print(f"{name}:{number}: model id '{model}' is not in {REGISTRY.as_posix()}")
+    if problems:
+        return 1
+    print("check-model-names: every model id named in the documents is in the registry")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

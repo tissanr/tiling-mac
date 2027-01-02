@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pipeline review findings",
+  "description": "What the reviewer job's review returns (docs/pipeline.md). The verdict is not part of it: the job derives it from the findings' severities and the CI result. Process notes never affect the verdict and are not part of the Pipeline-review record (docs/review.md).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "findings", "process_notes"],
+  "properties": {
+    "summary": { "type": "string" },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "file", "line", "problem", "fix"],
+        "properties": {
+          "severity": { "enum": ["blocking", "non-blocking"] },
+          "file": { "type": "string" },
+          "line": { "type": ["integer", "null"], "minimum": 1 },
+          "problem": { "type": "string" },
+          "fix": { "type": "string" }
+        }
+      }
+    },
+    "process_notes": {
+      "description": "Observations about the process rather than the code (docs/review.md, Process notes). Empty when there are none.",
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

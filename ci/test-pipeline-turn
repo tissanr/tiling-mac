@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Tests for ci/pipeline-turn: unit tests of who audits which expansion and whose
+turn the retrospective is, and e2e tests of the command against a fake `gh`."""
+
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+TURN = HERE / "pipeline-turn"
+turn = runpy.run_path(str(TURN))
+auditor, direction, retro = turn["auditor"], turn["direction"], turn["retro"]
+
+
+def at(day, hour=7):
+    return datetime(2026, 12, day, hour, tzinfo=timezone.utc)
+
+
+def stamp(day, hour=7):
+    return at(day, hour).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def expansion(number, day, vendor="Claude", closes=None):
+    body = f"Implemented-by: {vendor} model (agent:frontier), builder job" if vendor else "no line"
+    return {"number": number, "mergedAt": stamp(day), "body": f"{body}\nCloses #{closes or number + 100}"}
+
+
+def report(number, day, body="", comments=()):
+    return {"number": number, "createdAt": stamp(day), "body": body, "comments": [{"body": c} for c in comments]}
+
+
+def window(since, until, *parts):
+    return "\n".join([f"Direction-window: {since}..{until}", *(f"Direction-part: {p}" for p in parts)])
+
+
+class Auditor(unittest.TestCase):
+    def test_the_vendor_that_did_not_implement_audits(self):
+        for body, expected in (("Implemented-by: Claude m", "gpt"), ("**Implemented-by:** GPT m", "claude"),
+                               ("x\nImplemented-by: Grok m", "claude"), ("", "gpt"), (None, "gpt")):
+            with self.subTest(body=body):
+                self.assertEqual(auditor(body), expected)
+
+
+class Direction(unittest.TestCase):
+    MIXED = [expansion(1, 2), expansion(2, 11), expansion(3, 12, "GPT")]
+
+    def test_each_vendor_takes_the_other_vendors_expansions_of_the_window(self):
+        reports = [report(50, 10)]  # from before parts: the window starts when it was opened
+        for vendor, expected in (("gpt", [2]), ("claude", [3])):
+            got = direction(reports, self.MIXED, vendor, at(20))
+            self.assertEqual((got["action"], got["expansions"], got["since"], got["until"]),
+                             ("new", expected, stamp(10), stamp(20)))
+            self.assertEqual(got["window_line"], f"Direction-window: {stamp(10)}..{stamp(20)}")
+        self.assertEqual(direction([], self.MIXED, "gpt", at(20))["expansions"], [1, 2])
+
+    def test_one_vendors_expansions_are_the_other_vendors_run_alone(self):
+        only = [expansion(3, 12, "GPT")]
+        self.assertEqual(direction([], only, "gpt", at(20))["action"], "wait")
+        self.assertEqual(direction([], only, "claude", at(20))["action"], "new")
+
+    def test_without_expansions_gpt_looks(self):
+        self.assertEqual(direction([], [], "gpt", at(20))["action"], "new")
+        self.assertEqual(direction([], [], "claude", at(20))["action"], "wait")
+
+    def test_the_second_vendor_adds_its_part_to_the_same_report(self):
+        first = report(60, 20, window(stamp(10), stamp(20), "GPT"))
+        got = direction([report(50, 10), first], self.MIXED, "claude", at(20, 9))
+        self.assertEqual((got["action"], got["report"], got["expansions"], got["since"], got["until"]),
+                         ("add", 60, [3], stamp(10), stamp(20)))
+        self.assertEqual(got["part_line"], "Direction-part: Claude")
+        self.assertEqual(direction([first], self.MIXED, "gpt", at(21))["action"], "wait")
+
+    def test_a_complete_report_starts_the_next_window(self):
+        done = report(60, 20, window(stamp(10), stamp(20), "GPT"), ["Direction-part: Claude\nfindings"])
+        later = [*self.MIXED, expansion(4, 22, "GPT")]
+        got = direction([done], later, "claude", at(27))
+        self.assertEqual((got["action"], got["expansions"], got["since"]), ("new", [4], stamp(20)))
+        self.assertEqual(direction([done], later, "gpt", at(27))["action"], "wait")
+        # A quoted line is not a part.
+        quoted = report(60, 20, window(stamp(10), stamp(20), "GPT"), ["> Direction-part: Claude"])
+        self.assertEqual(direction([quoted], self.MIXED, "claude", at(20, 9))["action"], "add")
+
+    def test_a_report_missing_a_part_for_two_days_is_replaced_and_its_window_carried_over(self):
+        stale = report(60, 20, window(stamp(10), stamp(20), "GPT"))
+        got = direction([stale], self.MIXED, "gpt", at(22))
+        self.assertEqual((got["action"], got["since"], got["expansions"]), ("new", stamp(10), [2]))
+        self.assertFalse(got["carried_over"])  # it wrote its part: When decides
+
+    def test_the_missing_vendor_is_due_once_its_report_is_replaced(self):
+        stale = report(60, 20, window(stamp(10), stamp(20), "GPT"))
+        self.assertFalse(direction([stale], self.MIXED, "claude", at(21))["carried_over"])  # still `add`
+        got = direction([stale], self.MIXED, "claude", at(22))
+        self.assertEqual((got["action"], got["carried_over"], got["since"], got["expansions"]),
+                         ("new", True, stamp(10), [3]))
+
+
+class Retro(unittest.TestCase):
+    def test_the_vendors_take_turns(self):
+        for reports, expected in (([], "claude"), ([report(1, 1, "old, by Claude")], "gpt"),
+                                  ([report(1, 1, "Retro-by: GPT")], "claude"),
+                                  ([report(2, 5, "Retro-by: Claude"), report(1, 1, "Retro-by: GPT")], "gpt")):
+            with self.subTest(reports=reports):
+                for vendor in ("claude", "gpt"):
+                    got = retro(reports, vendor)
+                    self.assertEqual((got["turn"], got["yours"]), (expected, vendor == expected))
+                    self.assertNotEqual(got["second_opinion"], got["turn"])
+                    self.assertEqual(got["by_line"], "Retro-by: " + {"claude": "Claude", "gpt": "GPT"}[expected])
+
+
+GH = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if os.environ.get("GH_FAIL"):
+    sys.exit("HTTP 502")
+if args[-2:] != ["--limit", "1000"] or args[args.index("--state") + 1] not in ("all", "merged"):
+    sys.exit("unexpected gh call")
+label = args[args.index("--label") + 1] if "--label" in args else None
+name = "prs" if args[0] == "pr" else {"plan:expansion": "expansions"}.get(label, label)
+print(open(os.path.join(os.environ["FAKE_GH_DATA"], name + ".json")).read())
+'''
+
+
+class Command(unittest.TestCase):
+    def test_pipeline_turn_cli(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / "gh").write_text(GH)
+            (root / "gh").chmod(0o755)
+            prs = [expansion(2, 11, closes=7), expansion(3, 12, "GPT", closes=8), expansion(4, 13, closes=9)]
+            for name, value in (("report:direction", [report(50, 10)]), ("report:retro", [report(51, 10)]),
+                                ("expansions", [{"number": 7}, {"number": 8}]), ("prs", prs)):
+                (root / f"{name}.json").write_text(json.dumps(value))
+
+            def cli(*args, status=0, **env):
+                done = subprocess.run([sys.executable, str(TURN), *args], capture_output=True, text=True, timeout=60,
+                                      env=dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                                               FAKE_GH_DATA=str(root), **env))
+                self.assertEqual(done.returncode, status, done.stderr)
+                return json.loads(done.stdout) if status == 0 else done.stderr
+
+            # #4 closes no expansion issue.
+            for vendor, expected in (("gpt", [2]), ("claude", [3])):
+                got = cli("direction", "--vendor", vendor, "--now", stamp(20))
+                self.assertEqual((got["action"], got["expansions"]), ("new", expected))
+            # A report GPT never added its part to is replaced after two days.
+            stale = report(60, 20, window(stamp(10), stamp(20), "Claude"))
+            (root / "report:direction.json").write_text(json.dumps([stale]))
+            got = cli("direction", "--vendor", "gpt", "--now", stamp(22))
+            self.assertEqual((got["action"], got["carried_over"], got["expansions"]), ("new", True, [2]))
+            self.assertTrue(cli("retro", "--vendor", "gpt")["yours"])
+            self.assertFalse(cli("retro", "--vendor", "claude")["yours"])
+            self.assertIn("HTTP 502", cli("retro", "--vendor", "gpt", status=2, GH_FAIL="1"))
+
+
+if __name__ == "__main__":
+    unittest.main()

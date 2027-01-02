@@ -1,0 +1,834 @@
+#!/usr/bin/env python3
+"""GitHub leases and job history. See docs/pipeline.md for PIPELINE_* and exit codes.
+
+It also holds the parser of the identity part of pipeline/registry.toml, the rule
+who reviews whose pull requests and, from identity "verify" on, writes the lock and run-record refs with a GitHub App
+token minted by its sibling `pipeline-token` (docs/pipeline.md, Job identity).
+"""
+
+import argparse
+import base64
+import json
+import os
+import re
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import zoneinfo
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+OUTCOMES = ("done", "nothing to do", "usage gate", "busy", "lost lock", "error", "off")
+STALE = timedelta(minutes=30)
+INTERVAL = 300  # seconds between two beats of `run`
+FRESH = 300  # a beat this old once it is answered is sent again
+# A take reads the ref again (docs/pipeline.md, GitHub leases:
+# Check every take). There is no switch for these times: tests alter a copy of this file.
+CONFIRM = 5  # seconds between the write of a take and that read
+CONFIRM_PATIENCE = 60  # seconds to get an answer; with CONFIRM well within the 120 s of ci/pipeline-run
+CONFIRM_RETRY = 5  # seconds between the tries
+# A beat that got no answer (docs/pipeline.md, GitHub leases).
+# Another run may take the lease STALE after the last beat that landed; `run` stops
+# its command LIMIT after it, so within LIMIT + SLICE + GRACE it is gone.
+LIMIT = 1200  # seconds
+RETRY = 60  # seconds between the tries of `run`
+PATIENCE = 115  # `beat`, `release`: two minutes, less what starting and ending takes (ci/pipeline-run waits 120 s)
+PAUSE = 20  # seconds between their tries
+GRACE = 10  # seconds between SIGTERM and SIGKILL
+SLICE = 1  # seconds between two looks at the wall clock
+REQUEST = 30  # seconds one request may take
+BATCH = 100  # records per GraphQL request
+
+
+class Busy(Exception):
+    pass
+
+
+class Lost(Exception):
+    pass
+
+
+class Conflict(Exception):
+    pass
+
+
+class RegistryError(ValueError):
+    pass
+
+
+class Unanswered(RuntimeError):
+    """GitHub gave no answer, or a passing refusal: a beat is not lost by it."""
+
+
+class RegistryUnanswered(RegistryError, Unanswered):
+    pass
+
+
+class IdentityError(RuntimeError):
+    """No App token: the job stops (docs/pipeline.md, Job identity)."""
+
+
+STAGES = ("owner", "verify", "app")
+TOKEN_TTL = timedelta(minutes=50)  # installation tokens last an hour
+JOBS = ("builder", "reviewer", "janitor", "direction", "retro")
+AI_VENDORS = ("claude", "gpt")
+HOSTS = ("mac", "linux")
+CLASSES = ("frontier", "standard", "light")
+# The reviewer job of a pull request, by the vendor that implemented it
+# (docs/pipeline.md, Who implements, who reviews).
+REVIEWER_OF = {"Claude": "gpt", "GPT": "claude", "Grok": "claude"}
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def timestamp(value):
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def parse(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def component(name):
+    if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", name) or ".." in name:
+        raise ValueError(f"invalid ref component: {name!r}")
+    return name
+
+
+def implementer(body):
+    """(vendor, line) from a pull request's one `Implemented-by:` line, read as
+    ci/merge-reviewed reads it. ValueError says what is wrong."""
+    prefix = "Implemented-by:"
+    lines = [line[len(prefix):].strip() for line in (body or "").splitlines() if line.startswith(prefix)]
+    if len(lines) != 1:
+        raise ValueError(f"{len(lines)} `{prefix}` lines, not one")
+    match = re.match(rf"({'|'.join(REVIEWER_OF)})\b", lines[0])
+    if not match:
+        raise ValueError(f"`{prefix}` names no known vendor: {lines[0]}")
+    return match[1], lines[0]
+
+
+def parse_registry(text):
+    """The identity part of pipeline/registry.toml, validated. Other keys are left
+    to their own readers. `app_since` is required with identity "app" and refused
+    otherwise; ids may be 0 (not filled in yet) only under identity "owner"."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise RegistryError(f"registry is not valid TOML: {error}") from error
+
+    def need(table, key, kind, where=""):
+        if key not in table:
+            raise RegistryError(f"registry: {where}{key} is missing")
+        if type(table[key]) is not kind:
+            raise RegistryError(f"registry: {where}{key} must be a {kind.__name__}")
+        return table[key]
+
+    owner, identity = need(data, "owner", str), need(data, "identity", str)
+    if not re.fullmatch(r"[A-Za-z0-9-]+", owner):
+        raise RegistryError(f"registry: invalid owner {owner!r}")
+    if identity not in STAGES:
+        raise RegistryError(f"registry: identity must be one of {', '.join(STAGES)}, not {identity!r}")
+    app = need(data, "app", dict)
+    app_id, installation = need(app, "id", int, "app."), need(app, "installation", int, "app.")
+    bot = need(app, "bot", str, "app.")
+    if app_id < 0 or installation < 0 or not bot.endswith("[bot]"):
+        raise RegistryError("registry: invalid [app] id, installation or bot")
+    if identity != "owner" and not (app_id and installation):
+        raise RegistryError(f'registry: identity "{identity}" needs app.id and app.installation')
+    since = data.get("app_since")
+    if identity != "app":
+        if since is not None:
+            raise RegistryError('registry: app_since is only allowed with identity = "app"')
+    elif since is None:
+        raise RegistryError('registry: app_since is required with identity = "app"')
+    else:
+        try:
+            since = parse(since) if isinstance(since, str) else since
+        except ValueError:
+            since = None
+        if not isinstance(since, datetime) or since.utcoffset() is None:
+            raise RegistryError("registry: app_since must be a UTC time like 2027-01-15T12:00:00Z")
+        since = since.astimezone(timezone.utc)
+    return {"owner": owner, "identity": identity, "app_since": since,
+            "app_id": app_id, "installation": installation, "bot": bot}
+
+
+def parse_cron(text):
+    """(minutes, hours) of a `M H * * *` schedule. Minute and hour take `*`,
+    `*/n`, `a`, `a-b` and comma lists; day, month and weekday must be `*`."""
+    fields = text.split() if isinstance(text, str) else []
+    if len(fields) != 5 or fields[2:] != ["*", "*", "*"]:
+        raise RegistryError(f"registry: bad cron {text!r} (expected `M H * * *`)")
+
+    def values(field, top):
+        found = set()
+        for part in field.split(","):
+            match = re.fullmatch(r"(\*|(\d+)(?:-(\d+))?)(?:/(\d+))?", part)
+            step = int(match[4]) if match and match[4] else 1
+            if not match or (match[4] and match[1] != "*" and not match[3]) or step == 0:
+                raise RegistryError(f"registry: bad cron {text!r}")
+            low, high = (0, top) if match[1] == "*" else (int(match[2]), int(match[3] or match[2]))
+            if low > high or high > top:
+                raise RegistryError(f"registry: bad cron {text!r}")
+            found.update(range(low, high + 1, step))
+        return sorted(found)
+
+    return values(fields[0], 59), values(fields[1], 23)
+
+
+def slots(cron, instant, zone, count=2):
+    """The latest `count` scheduled times at or before `instant`, newest first, in
+    UTC. `cron` is local time in `zone`, an IANA name. A local time that a clock
+    change skips is no slot; one that occurs twice is one slot, the first time."""
+    minutes, hours = parse_cron(cron)
+    zone = zoneinfo.ZoneInfo(zone)
+    # From tomorrow: a clock set back over midnight puts today before tomorrow's first slot.
+    found, day = [], instant.astimezone(zone).date() + timedelta(days=1)
+    while len(found) < count:
+        for hour in reversed(hours):
+            for minute in reversed(minutes):
+                local = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
+                slot = local.astimezone(timezone.utc)
+                skipped = slot.astimezone(zone).replace(tzinfo=None) != local.replace(tzinfo=None)
+                if not skipped and slot <= instant and len(found) < count:
+                    found.append(slot)
+        day -= timedelta(days=1)
+    return found
+
+
+def missed(cron, instant, ended, zone):
+    """A run is missed once it is more than one interval past its schedule: the
+    latest run ended (`ended`, or None) before the slot before the latest."""
+    return ended is None or ended < slots(cron, instant, zone)[1]
+
+
+def parse_pause(value, where):
+    """The `paused` table of a run: all of `since`, `until` and `reason`, the times
+    in UTC with `until` later, the reason one line."""
+    where = f"registry: {where}: paused"
+    if not isinstance(value, dict) or set(value) != {"since", "until", "reason"}:
+        raise RegistryError(f"{where} must be a table of since, until and reason")
+    pause = {"reason": value["reason"]}
+    for key in ("since", "until"):
+        time = value[key]
+        try:
+            time = parse(time) if isinstance(time, str) else time
+        except ValueError:
+            time = None
+        if not isinstance(time, datetime) or time.utcoffset() != timedelta(0):
+            raise RegistryError(f"{where}.{key} must be a UTC time like 2027-01-15T12:00:00Z")
+        pause[key] = time.astimezone(timezone.utc)
+    if pause["until"] <= pause["since"]:
+        raise RegistryError(f"{where}.until must be later than paused.since")
+    reason = pause["reason"]
+    if not isinstance(reason, str) or not reason.strip() or reason.splitlines() != [reason]:
+        raise RegistryError(f"{where}.reason must be one line of text")
+    return pause
+
+
+def parse_zones(hosts):
+    """{host: IANA name} from the tables `[hosts.<name>]`."""
+    if not isinstance(hosts, dict):
+        raise RegistryError("registry: hosts must be a table")
+    zones = {}
+    for host, table in hosts.items():
+        if host not in HOSTS:
+            raise RegistryError(f"registry: unknown host {host!r} in [hosts]")
+        if not isinstance(table, dict) or set(table) != {"timezone"}:
+            raise RegistryError(f"registry: hosts.{host} must be a table with timezone, and only it")
+        name = table["timezone"]
+        # Against the list, so that a case-insensitive file system accepts no more than another.
+        if not isinstance(name, str) or name not in zoneinfo.available_timezones():
+            raise RegistryError(f"registry: hosts.{host}: unknown timezone {name!r}")
+        zones[host] = name
+    return zones
+
+
+def parse_schedule(text):
+    """The models and `[[run]]` entries of pipeline/registry.toml, validated; an
+    entry also has the `timezone` of its host, from `[hosts.<name>]`.
+    Separate from parse_registry, so that a broken schedule never stops the
+    writes of a job. A registry without them has no runs."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise RegistryError(f"registry is not valid TOML: {error}") from error
+    models, entries = data.get("models", {}), data.get("run", [])
+    if not isinstance(models, dict) or not isinstance(entries, list):
+        raise RegistryError("registry: models must be a table and run an array of tables")
+    for vendor, table in models.items():
+        if vendor not in AI_VENDORS:
+            raise RegistryError(f"registry: unknown vendor {vendor!r} in [models]")
+        if not isinstance(table, dict):
+            raise RegistryError(f"registry: models.{vendor} must be a table")
+        allowed = CLASSES + (("reasoning",) if vendor == "gpt" else ())
+        for key, value in table.items():
+            if key not in allowed:
+                raise RegistryError(f"registry: unknown class {key!r} in models.{vendor}")
+            if not isinstance(value, str) or not value:
+                raise RegistryError(f"registry: models.{vendor}.{key} must be a non-empty string")
+    zones = parse_zones(data.get("hosts", {}))
+    runs, seen = [], set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise RegistryError("registry: run must be an array of tables")
+        job, vendor, host = entry.get("job"), entry.get("vendor"), entry.get("host")
+        if job not in JOBS:
+            raise RegistryError(f"registry: unknown job {job!r}")
+        if vendor not in (*AI_VENDORS, "script"):
+            raise RegistryError(f"registry: unknown vendor {vendor!r}")
+        if host not in HOSTS:
+            raise RegistryError(f"registry: unknown host {host!r}")
+        where = f"run {job}/{vendor}/{host}"
+        if (job == "janitor") != (vendor == "script"):
+            raise RegistryError(f"registry: {where}: the janitor, and only it, has vendor \"script\"")
+        if type(entry.get("enabled")) is not bool:
+            raise RegistryError(f"registry: {where}: enabled must be true or false")
+        parse_cron(entry.get("cron"))
+        name = entry.get("name")
+        if (vendor == "gpt") != (isinstance(name, str) and bool(name)):
+            raise RegistryError(f"registry: {where}: a gpt run, and only it, names its Codex automation in `name`")
+        extra = set(entry) - {"job", "vendor", "host", "cron", "enabled", "name", "paused"}
+        if extra:
+            raise RegistryError(f"registry: {where}: unknown key {sorted(extra)[0]!r}")
+        if vendor != "script" and "frontier" not in models.get(vendor, {}):
+            raise RegistryError(f"registry: {where}: models.{vendor}.frontier is missing")
+        if (job, vendor, host) in seen:
+            raise RegistryError(f"registry: {where} appears twice")
+        seen.add((job, vendor, host))
+        entry = dict(entry)
+        if "paused" in entry:
+            if vendor == "script":
+                raise RegistryError(f"registry: {where}: the janitor reports a pause, it cannot be paused")
+            if not entry["enabled"]:
+                raise RegistryError(f"registry: {where}: paused is only for an enabled run")
+            entry["paused"] = parse_pause(entry["paused"], where)
+        if host in zones:
+            entry["timezone"] = zones[host]
+        elif entry["enabled"]:
+            raise RegistryError(f"registry: {where}: an enabled run needs hosts.{host}.timezone")
+        runs.append(entry)
+    return {"models": models, "runs": runs}
+
+
+def app_writes(registry, instant):
+    """Whether every write goes out as the App: identity "app" from app_since on."""
+    return registry["identity"] == "app" and instant >= registry["app_since"]
+
+
+expired = None  # set by `until`: whether what is under way must end now
+
+
+@contextmanager
+def until(over):
+    """Requests in this block end as soon as `over()` holds."""
+    global expired
+    expired = over
+    try:
+        yield
+    finally:
+        expired = None
+
+
+def execute(command, timeout, input=None, env=None):
+    """Run a command to its end. It is killed, as Unanswered, after `timeout` seconds or
+    once `expired` says so, which is asked every SLICE: a timeout alone does not count
+    the time a machine is suspended. Its input is a file, not a pipe that communicate()
+    fills: Python 3.11 writes no more of it after a first expired wait."""
+    end = time.monotonic() + timeout
+    with nullcontext(subprocess.DEVNULL) if input is None else tempfile.TemporaryFile("w+") as stdin:
+        if input is not None:
+            stdin.write(input)
+            stdin.seek(0)
+        with subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, env=env) as child:
+            try:
+                while True:
+                    if expired and expired():
+                        raise Unanswered("no answer within the time limit")
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        raise Unanswered(f"no answer in {timeout} s")
+                    try:
+                        out, err = child.communicate(timeout=min(SLICE, left))
+                        return subprocess.CompletedProcess(command, child.returncode, out, err)
+                    except subprocess.TimeoutExpired:
+                        pass
+            except BaseException:
+                child.kill()
+                raise
+
+
+# How `gh` reports that no whole answer came: its own line for a name that does not
+# resolve, Go's `Get "<url>": <cause>`, or a connection that broke within the answer.
+NO_ANSWER = re.compile(r'^(error connecting to |(Get|Post|Patch) "https?://|unexpected EOF$|(read|write) tcp '
+                       r'|stream error: |http2: |net/http: |context deadline exceeded)', re.M)
+
+
+def unanswered(text):
+    """Whether this stderr of `gh api` leaves open what GitHub would have said."""
+    status = re.search(r"\(HTTP (\d{3})\)|^gh: HTTP (\d{3})$", text, re.M)
+    if not status:
+        return bool(NO_ANSWER.search(text))
+    code = int(status[1] or status[2])
+    return code >= 500 or code == 429 or code == 403 and "rate limit" in text.lower()
+
+
+def gh(*args, input=None, env=None):
+    done = execute(["gh", *args], REQUEST, input, env)
+    if done.returncode:
+        text = done.stderr.strip() or "gh api failed"
+        raise (Unanswered if unanswered(text) else RuntimeError)(text)
+    return done.stdout
+
+
+def read_registry():
+    """pipeline/registry.toml as it is on dev now, read with the ambient login."""
+    try:
+        answer = gh("api", "repos/{owner}/{repo}/contents/pipeline/registry.toml?ref=dev")
+    except RuntimeError as error:
+        kind = RegistryUnanswered if isinstance(error, Unanswered) else RegistryError
+        raise kind(f"cannot read pipeline/registry.toml on dev: {error}") from error
+    return base64.b64decode(json.loads(answer)["content"]).decode()
+
+
+def mint_token(registry_text):
+    """An App installation token from the sibling pipeline-token, after its
+    permission check and issues read (the verify stage)."""
+    script = Path(__file__).resolve().with_name("pipeline-token")
+    if not script.is_file():
+        raise IdentityError(f"{script} is missing: extract pipeline-token beside pipeline-lock")
+    try:
+        done = execute([sys.executable, str(script), "--verify", "--registry", "-"], 60, registry_text)
+    except Unanswered as error:
+        raise IdentityError("pipeline-token timed out") from error
+    lines = done.stderr.strip().splitlines()
+    if done.returncode:
+        raise IdentityError(lines[-1] if lines else f"pipeline-token exited {done.returncode}")
+    if not done.stdout.strip():
+        raise IdentityError("pipeline-token printed no token")
+    return done.stdout.strip()
+
+
+class Identity:
+    """Who writes the lock and run-record refs: the ambient `gh` login under
+    identity "owner", an App token from "verify" on. Reads go out as the ambient
+    login. The registry is read again before every write."""
+
+    def __init__(self, read=read_registry, mint=mint_token, clock=None):
+        self.read, self.mint, self.clock = read, mint, clock or now
+        self.text = self.current = None
+        self.token = self.minted = None
+        self.check = None  # None under "owner", else "ok" or why the token failed
+        self.fallback = False  # a failed check is recorded with the ambient login
+
+    def registry(self, refresh=False):
+        if refresh or self.current is None:
+            self.text = self.read()
+            self.current = parse_registry(self.text)
+        return self.current
+
+    def env(self, write):
+        registry = self.registry(refresh=write)
+        if not write or registry["identity"] == "owner" or self.fallback:
+            return None
+        instant = self.clock()
+        if self.token is None or instant - self.minted >= TOKEN_TTL:
+            try:
+                self.token = self.mint(self.text)
+            except Exception as error:
+                self.token, self.check = None, f"error: {error}"
+                raise IdentityError(self.check) from error
+            self.minted, self.check = instant, "ok"
+        return dict(os.environ, GH_TOKEN=self.token)
+
+    def for_record(self):
+        """Before the final run record: a failed check is still recorded, with the
+        ambient login, unless every write goes out as the App by now."""
+        try:
+            self.env(True)
+        except IdentityError:
+            if app_writes(self.current, self.clock()):
+                raise
+            self.fallback = True
+        return self.labels()
+
+    def labels(self):
+        registry = self.current
+        if registry is None or registry["identity"] == "owner":
+            return {"identity": "owner"} if registry else {}
+        return {"identity": registry["identity"], "identity_check": self.check}
+
+
+def api(method, path, body=None, pages=False, env=None):
+    args = ["api", "repos/{owner}/{repo}/git/" + path, "--method", method]
+    if pages:
+        args += ["--paginate", "--slurp"]
+    if body is not None:
+        args += ["--input", "-"]
+    try:
+        return json.loads(gh(*args, input=json.dumps(body) if body else None, env=env))
+    except RuntimeError as error:
+        if path.startswith("refs") and re.search(r"HTTP (409|422)\b", str(error)):
+            raise Conflict(str(error)) from error
+        raise
+
+
+def graphql(selection, env=None):
+    """Read `selection` of the repository. `gh` fills in {owner} and {repo}."""
+    query = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { %s } }" % selection
+    return json.loads(gh("api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}", "-f", "query=" + query, env=env))
+
+
+class Records:
+    def __init__(self, request=None, identity=None):
+        if request is None:
+            identity = identity or Identity()
+
+            def request(method, path, body=None, pages=False):
+                if method == "QUERY":  # a read, so with the ambient login
+                    return graphql(body, env=identity.env(False))
+                return api(method, path, body, pages, env=identity.env(method != "GET"))
+        self.request = request
+        self.identity = identity
+
+    def refs(self, prefix):
+        pages = self.request("GET", "matching-refs/pipeline/" + prefix, pages=True)
+        for page in pages:
+            for ref in page:
+                yield ref["ref"].removeprefix("refs/pipeline/"), ref["object"]["sha"]
+
+    def read(self, sha):
+        return json.loads(self.request("GET", "commits/" + sha)["message"])
+
+    def head(self, path):
+        # matching-refs also returns longer names, e.g. review-12 for review-1.
+        return next((sha for name, sha in self.refs(path) if name == path), None)
+
+    def current(self, path):
+        sha = self.head(path)
+        return (sha, self.read(sha)) if sha else (None, None)
+
+    def objects(self, shas, fields):
+        """{sha: its commit's `fields`} in one GraphQL request. Whatever is missing
+        from the answer is an error, never a shorter result."""
+        answer = self.request("QUERY", "graphql", " ".join(
+            f"o{n}: object(oid: {json.dumps(sha)}) {{ ... on Commit {{ {fields} }} }}" for n, sha in enumerate(shas)))
+        if answer.get("errors"):
+            raise RuntimeError(f"GitHub answered with errors: {json.dumps(answer['errors'])[:300]}")
+        found = (answer.get("data") or {}).get("repository") or {}
+        for n, sha in enumerate(shas):
+            if not found.get(f"o{n}"):
+                raise RuntimeError(f"record {sha} is missing from GitHub's answer")
+        return {sha: found[f"o{n}"] for n, sha in enumerate(shas)}
+
+    def history(self, path):
+        """The records of a ref, newest first, a page at a time. Each must be the
+        parent of the one before it, up to the first, which has none."""
+        sha = self.head(path)
+        while sha:
+            page = self.objects([sha], f"history(first: {BATCH}) {{ nodes {{ oid message parents(first: 1) {{ nodes {{ oid }} }} }} }}")
+            nodes = page[sha]["history"]["nodes"]
+            if not nodes:
+                raise RuntimeError(f"record {sha} is missing from GitHub's answer")
+            for commit in nodes:
+                if commit["oid"] != sha:
+                    raise RuntimeError(f"record {sha} is missing from GitHub's answer")
+                yield json.loads(commit["message"])
+                parents = commit["parents"]["nodes"]
+                sha = parents[0]["oid"] if parents else None
+
+    def listing(self):
+        refs = [(name, sha) for name, sha in self.refs("") if name.startswith(("locks/", "runs/"))]
+        shas, messages = list(dict.fromkeys(sha for _, sha in refs)), {}
+        for start in range(0, len(shas), BATCH):
+            messages.update(self.objects(shas[start:start + BATCH], "message"))
+        return {name: json.loads(messages[sha]["message"]) for name, sha in refs}
+
+    def append(self, path, parent, record):
+        dev = self.request("GET", "ref/heads/dev")["object"]["sha"]
+        tree = self.request("GET", "commits/" + dev)["tree"]["sha"]
+        commit = self.request("POST", "commits", {
+            "tree": tree, "parents": [parent] if parent else [],
+            "message": json.dumps(record, separators=(",", ":"))})
+        sha = commit["sha"]
+        if parent:
+            ref = self.request("PATCH", "refs/pipeline/" + path, {"sha": sha, "force": False})
+        else:
+            ref = self.request("POST", "refs", {"sha": sha, "ref": "refs/pipeline/" + path})
+        if ref["object"]["sha"] != sha:
+            raise RuntimeError("unexpected GitHub ref response")
+
+    def record(self, identity, outcome, summary):
+        path = "runs/{job}/{vendor}/{host}".format(**identity)
+        parent, old = self.current(path)
+        if old and old["run"] == identity["run"]:
+            return
+        labels = self.identity.for_record() if self.identity else {}
+        self.append(path, parent, dict(identity, ended=timestamp(now()), outcome=outcome, summary=summary,
+                                       **labels))
+
+
+def identity(job, run):
+    started = parse(os.environ.get("PIPELINE_STARTED", timestamp(now())))
+    if not run or not started.tzinfo:
+        raise ValueError("use a unique PIPELINE_RUN and a timezone-aware start time")
+    return dict(job=component(job), run=run, started=timestamp(started),
+                vendor=component(os.environ.get("PIPELINE_VENDOR", "script")),
+                host=component(os.environ.get("PIPELINE_HOST", socket.gethostname())),
+                model=os.environ.get("PIPELINE_MODEL", "script"))
+
+
+class Mark:
+    """A moment. Its age counts by the wall clock, which goes on while the machine is
+    suspended, or by the monotonic one if that says more: the wall clock can be set back."""
+
+    def __init__(self, clock):
+        self.clock, self.wall, self.monotonic = clock, clock(), time.monotonic()
+
+    def age(self):
+        return max((self.clock() - self.wall).total_seconds(), time.monotonic() - self.monotonic)
+
+
+def say(text):
+    """One line on stderr, or none: a full or closed pipe must not hold up `run`."""
+    try:
+        if select.select([], [sys.stderr], [], 0)[1]:
+            os.write(sys.stderr.fileno(), f"pipeline-lock: {' '.join(text.split())}".encode()[:500] + b"\n")
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+class Lease:
+    def __init__(self, records, name, owner, clock=now):
+        self.records = records
+        self.path = "locks/" + component(name)
+        self.owner = owner
+        self.clock = clock
+        self.lost = False
+        self.landed = None  # Mark of the last beat known to have landed, not later than its record's `beat`
+        self.sent = []  # (record, Mark) of the writes since then, whose answer is missing
+
+    def take(self):
+        parent, old = self.records.current(self.path)
+        instant = self.clock()
+        if old is not None and old["state"] != "released":
+            if old["state"] != "held":
+                raise ValueError("invalid lock record")
+            if instant - parse(old["beat"]) <= STALE:
+                raise Busy(self.path)
+        try:
+            self.records.append(self.path, parent, dict(self.owner, state="held", beat=timestamp(instant)))
+        except Conflict as exc:
+            raise Busy(self.path) from exc
+        try:
+            self.confirm()
+        except (KeyboardInterrupt, SystemExit):
+            # Nobody knows of this lease yet, so nobody else would release it.
+            try:
+                self.release()  # refused if the record is another run's
+            except Exception as exc:
+                say(f"{self.path}: not released: {exc}")
+            raise
+
+    def confirm(self):
+        """Read the ref again after the write of a take. Two writes in one moment have
+        both been answered with success, and the ref kept one (the cause is not proven)."""
+        time.sleep(CONFIRM)
+        start = Mark(self.clock)
+        while True:
+            try:
+                with until(lambda: start.age() >= CONFIRM_PATIENCE):
+                    _, record = self.records.current(self.path)
+                if record is None:
+                    raise RuntimeError("the ref is not there")
+                break
+            except Exception as exc:
+                if start.age() + CONFIRM_RETRY >= CONFIRM_PATIENCE:
+                    raise RuntimeError(f"{self.path}: the take could not be confirmed: {exc}") from exc
+                say(f"{self.path}: {exc}; reading again in {CONFIRM_RETRY} s")
+            time.sleep(CONFIRM_RETRY)
+        if record["run"] != self.owner["run"]:
+            raise Busy(self.path)
+        if record["state"] != "held":
+            raise RuntimeError(f"{self.path}: the take could not be confirmed: the record is {record['state']}")
+
+    def wait(self, seconds=300):
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                self.take()
+                return
+            except Busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(5, remaining))
+                if time.monotonic() >= deadline:
+                    raise
+
+    def ours(self):
+        """The current record, if this run holds the lease or just released it. One of
+        our own writes that landed although its answer was lost is known by its record."""
+        sha, record = self.records.current(self.path)
+        for sent, mark in self.sent:
+            if sent == record:
+                self.landed = mark
+        released = bool(record) and record["state"] == "released" and any(sent == record for sent, _ in self.sent)
+        if not released and (not record or record["state"] != "held" or record["run"] != self.owner["run"]):
+            raise Lost(self.path)
+        return sha, record
+
+    def attempt(self, state):
+        """Write one record on top of the current one. Raises Unanswered if it is open
+        whether it landed; every other error means that the lease is lost."""
+        parent, old = self.ours()
+        while old["state"] == "held":
+            mark = Mark(self.clock)
+            record = dict(old, state=state, beat=timestamp(mark.wall))
+            self.sent.append((record, mark))
+            try:
+                # Never refresh parent between this check and the fast-forward.
+                self.records.append(self.path, parent, record)
+            except Conflict as refused:
+                # Another run took the lease over, unless a beat of this run moved the
+                # ref: an earlier one that landed late, or one from beside this command.
+                try:
+                    moved, old = self.ours()
+                except Exception:
+                    raise refused
+                if moved == parent:
+                    raise
+                parent = moved
+                continue
+            self.landed, self.sent = mark, []
+            return
+
+    def update(self, state, patience=0):
+        """One record, tried again for `patience` seconds while GitHub does not answer."""
+        if self.lost:
+            raise Lost(self.path)
+        start = Mark(self.clock)
+        while True:
+            try:
+                with until(patience and (lambda: start.age() >= patience)):
+                    return self.attempt(state)
+            except Exception as exc:
+                if not isinstance(exc, Unanswered) or start.age() + PAUSE >= patience:
+                    self.lost = True
+                    raise Lost(f"{self.path}: {exc}") from exc
+                say(f"{self.path}: {exc}; trying again in {PAUSE} s")
+            time.sleep(PAUSE)
+
+    def release(self, patience=0):
+        self.update("released", patience)
+
+    def beat(self, patience=0):
+        while True:
+            self.update("held", patience)
+            if self.landed.age() < FRESH:
+                return
+
+    def over(self):
+        return self.landed.age() >= LIMIT
+
+    def watch(self, child, since, seconds):
+        """The exit status of the command, or None `seconds` after the Mark `since`."""
+        while True:
+            if child.poll() is not None:
+                return child.returncode
+            if self.over():
+                raise Lost(f"{self.path}: no beat has landed for {LIMIT} s")
+            left = seconds - since.age()
+            if left <= 0:
+                return None
+            try:
+                child.wait(timeout=min(SLICE, left))
+            except subprocess.TimeoutExpired:
+                pass
+
+    def run(self, command, interval=INTERVAL, grace=GRACE, retry=RETRY):
+        self.beat(PATIENCE)
+        child = subprocess.Popen(command, start_new_session=True)
+        try:
+            since, wait = self.landed, interval
+            while True:
+                code = self.watch(child, since, wait)
+                if code is not None:
+                    return code if code >= 0 else 128 - code
+                tried = Mark(self.clock)
+                try:
+                    with until(self.over):
+                        self.attempt("held")
+                    since, wait = self.landed, interval
+                except Unanswered as exc:
+                    since, wait = tried, retry
+                    if not self.over():
+                        say(f"{self.path}: {exc}; the command goes on, trying again every {retry} s "
+                            f"for at most {LIMIT - self.landed.age():.0f} s")
+                except Lost:
+                    raise
+                except Exception as exc:
+                    raise Lost(f"{self.path}: {exc}") from exc
+        except BaseException as exc:
+            self.lost = self.lost or isinstance(exc, Lost)
+            # Even if the leader exits on TERM, a grandchild may ignore it.
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+                time.sleep(grace)
+                os.killpg(child.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):  # macOS: EPERM once all have exited
+                pass
+            child.wait()
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("list")
+    record = commands.add_parser("record")
+    record.add_argument("job")
+    record.add_argument("--outcome", required=True, choices=OUTCOMES)
+    record.add_argument("--summary", default="")
+    for action in ("take", "beat", "release", "run"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("lock")
+        if action == "run":
+            cmd.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    records = Records()
+    if args.action == "list":
+        print(json.dumps(records.listing(), sort_keys=True))
+        return 0
+    run = os.environ.get("PIPELINE_RUN")
+    if args.action == "record":
+        records.record(identity(args.job, run), args.outcome, args.summary)
+        return 0
+    lease = Lease(records, args.lock, identity(os.environ.get("PIPELINE_JOB", args.lock), run))
+    if args.action == "run":
+        if not args.command:
+            parser.error("run needs a command")
+        return lease.run(args.command)
+    if args.action == "take":
+        lease.take()
+    else:
+        getattr(lease, args.action)(PATIENCE)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as error:
+        print(f"pipeline-lock: {type(error).__name__}: {error}", file=sys.stderr)
+        sys.exit(3 if isinstance(error, Lost) else 4 if isinstance(error, Busy) else 1)

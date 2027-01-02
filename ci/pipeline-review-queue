@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""The pull requests a reviewer job takes (docs/pipeline.md, Who implements, who reviews).
+
+    ci/pipeline-review-queue --vendor claude|gpt [--repo OWNER/NAME]
+
+Prints one JSON line {"vendor","queue":[{"number","head","implemented_by"}],
+"unassigned":[{"number","reason"}]}. `queue` holds the open pull requests into dev
+labelled only `review:needed` that another vendor implemented and this one reviews,
+those labelled `urgent` first, then oldest first. `unassigned` lists those no reviewer
+takes: their `Implemented-by:` line is missing or unusable, or they come from a fork,
+whose code only the owner decides on (docs/pipeline.md, A public repository). Exit 1
+if GitHub cannot be read. It changes nothing.
+"""
+
+import argparse
+import json
+import os
+import runpy
+import subprocess
+import sys
+from pathlib import Path
+
+
+def select(prs, vendor, locks):
+    """(queue, unassigned) of `vendor` from pull requests as `gh pr list` gives them."""
+    queue, unassigned = [], []
+    def urgent(pr):
+        return any(n["name"] == "urgent" for n in pr["labels"])
+
+    for pr in sorted(prs, key=lambda p: (not urgent(p), p["createdAt"], p["number"])):
+        if [n["name"] for n in pr["labels"] if n["name"].startswith("review:")] != ["review:needed"]:
+            continue
+        if pr["isCrossRepository"]:
+            unassigned.append({"number": pr["number"], "reason": "it comes from a fork"})
+            continue
+        try:
+            name, line = locks["implementer"](pr["body"])
+        except ValueError as error:
+            unassigned.append({"number": pr["number"], "reason": str(error)})
+            continue
+        if locks["REVIEWER_OF"][name] == vendor:
+            queue.append({"number": pr["number"], "head": pr["headRefOid"], "implemented_by": line})
+    return queue, unassigned
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--vendor", required=True, choices=("claude", "gpt"), help="whose reviewer job asks")
+    parser.add_argument("--repo", help="OWNER/NAME; defaults to the repository of the current directory")
+    args = parser.parse_args()
+    here = Path(__file__).resolve()
+    # As in ci/janitor: never load a sibling of a lone copy in a shared temporary directory.
+    if here.name != "pipeline-review-queue":
+        sys.exit("extract pipeline-review-queue and pipeline-lock together in a private directory")
+    locks = runpy.run_path(str(here.with_name("pipeline-lock")))
+    if args.repo:
+        os.environ["GH_REPO"] = args.repo
+    # No --label: with it gh asks the search index, which lags behind the labels.
+    done = subprocess.run(["gh", "pr", "list", "--state", "open", "--base", "dev", "--limit", "1000", "--json",
+                           "number,labels,body,createdAt,headRefOid,isCrossRepository"], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit("pipeline-review-queue: gh failed: " + done.stderr.strip())
+    queue, unassigned = select(json.loads(done.stdout), args.vendor, locks)
+    print(json.dumps({"vendor": args.vendor, "queue": queue, "unassigned": unassigned}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

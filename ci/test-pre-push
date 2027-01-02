@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Drives the real ci/hooks/pre-push through git push in a scratch repository.
+set -euo pipefail
+src="$(cd "$(dirname "$0")" && pwd)"
+fail() { echo "test-pre-push: $*" >&2; exit 1; }
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+w="$tmp/work"
+
+git init -q --bare "$tmp/remote.git"
+git init -q -b main "$w"
+mkdir -p "$w/ci/hooks"
+cp -p "$src/guard-main" "$w/ci/"
+cp -p "$src/hooks/pre-push" "$w/ci/hooks/"
+[ -x "$w/ci/hooks/pre-push" ] || fail "ci/hooks/pre-push is not executable, so git would skip it"
+# The hook must never start CI, or anything else that runs the app's code, on this host.
+printf '#!/usr/bin/env bash\ntouch "%s"\n' "$tmp/ci-ran" > "$w/ci/run"; chmod +x "$w/ci/run"
+g() { git -C "$w" -c user.name=ci -c user.email=ci@example.invalid "$@"; }
+g add -A; g commit -q -m init
+g remote add origin "$tmp/remote.git"
+g -c core.hooksPath=/dev/null push -q origin main main:dev # seed the remote without the hook
+g config core.hooksPath ci/hooks
+g checkout -q -b feature; g commit -q --allow-empty -m change
+
+g push -q origin feature || fail "a branch push was refused"
+mkdir -p "$w/sub"; (cd "$w/sub" && git push -q origin feature:feature-2) || fail "a push from a subdirectory was refused"
+for target in main dev; do
+  if g push -q origin "feature:$target" 2>"$tmp/err"; then fail "feature -> $target was not refused"; fi
+  grep -q "pushing to $target is not allowed" "$tmp/err" || fail "refusal not explained: $(cat "$tmp/err")"
+done
+if g push -q origin feature:feature-3 feature:dev 2>/dev/null; then fail "dev among several refs was not refused"; fi
+if g push -q origin :dev 2>/dev/null; then fail "deleting dev was not refused"; fi
+if g push -q origin feature:refs/pipeline/locks/x 2>/dev/null; then fail "a pipeline ref was not refused"; fi
+[ "$(git -C "$tmp/remote.git" rev-parse dev main | sort -u)" = "$(g rev-parse main)" ] || fail "dev or main moved"
+if git -C "$tmp/remote.git" rev-parse -q --verify refs/heads/feature-3 >/dev/null; then fail "a refused push published a branch"; fi
+[ ! -e "$tmp/ci-ran" ] || fail "the hook ran ci/run on this host"
+echo "pre-push: branches are pushed without running anything; main, dev and refs/pipeline are refused"

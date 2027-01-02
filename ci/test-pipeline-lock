@@ -1,0 +1,1425 @@
+#!/usr/bin/env python3
+"""Lease races in memory and through separate clients of a local Git data API."""
+
+import hashlib
+import json
+import os
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+LOCK = HERE / "pipeline-lock"
+module = runpy.run_path(str(LOCK))
+Records, Lease = module["Records"], module["Lease"]
+Busy, Lost, Conflict = module["Busy"], module["Lost"], module["Conflict"]
+Identity, IdentityError = module["Identity"], module["IdentityError"]
+START = datetime(2026, 12, 21, tzinfo=timezone.utc)
+
+
+def shortened(**seconds):
+    """The source of ci/pipeline-lock with other times, and nothing else changed: the
+    script itself has no switch for them, which could expire a live lease too early
+    or take away the pause before a take reads the ref again. Here that pause is off
+    unless `CONFIRM` says otherwise; the read stays."""
+    source = LOCK.read_text()
+    seconds = dict({"CONFIRM": 0}, **seconds)
+    for name, value in seconds.items():
+        source, count = re.subn(rf"^{name} = \d+\b", f"{name} = {value}", source, flags=re.M)
+        assert count == 1, name
+    return source
+
+
+def private_copy(directory, *names):
+    """The scripts `names` of ci/ in `directory`, and beside them a pipeline-lock whose
+    takes don't pause: for the tests of the scripts that take a lease themselves."""
+    for name in names:
+        shutil.copy(HERE / name, directory)
+    (Path(directory) / "pipeline-lock").write_text(shortened())
+
+
+def times(**seconds):
+    """The same for the module loaded here."""
+    return patch.dict(Lease.run.__globals__, seconds)
+
+
+def patched(test, **seconds):
+    """`times` until the end of `test`."""
+    patcher = times(**seconds)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
+def registry(identity="owner", since=None):
+    ids = 0 if identity == "owner" else 7
+    line = f'app_since = "{since}"\n' if since else ""
+    return (f'owner = "owner"\nidentity = "{identity}"\n{line}'
+            f'[app]\nid = {ids}\ninstallation = {ids}\nbot = "tiling-mac-pipeline[bot]"\n')
+
+
+class Refusal(Exception):
+    """An HTTP error of the fake GitHub."""
+    def __init__(self, code, message):
+        super().__init__(f"gh: {message} (HTTP {code})")
+        self.code, self.message = code, message
+
+
+class NoAnswer(Exception):
+    """The fake GitHub closes the connection."""
+
+
+class Git:
+    """Atomic ref operations. No expected-value delete."""
+    def __init__(self):
+        self.refs = {}
+        self.commits = {}
+        self.methods = []
+        self.requests = []  # (method, path) of every request
+        self.fault = None  # called with (method, path, body) before a request is served
+        self.after = None  # likewise, once it is served and before it is answered
+        self.spoil = None  # changes the answer to a GraphQL query
+        self.swallow = False  # answer a write that would be refused with success, and drop it
+        self.tokens = []  # (method, GH_TOKEN) of every request through the CLI
+        self.mutex = threading.Lock()
+
+    def __call__(self, method, path, body=None, pages=False):
+        with self.mutex:
+            self.methods.append(method)
+            self.requests.append((method, path))
+            if self.fault:
+                self.fault(method, path, body)
+            answer = self.request(method, path, body, pages)
+            if self.after:
+                self.after(method, path, body)
+            return answer
+
+    def query(self, selection):
+        """GitHub's answer to `alias: object(oid: "…") { ... on Commit { … } }` selections."""
+        asked = re.findall(r'(\w+): object\(oid: "([^"]*)"\) \{ \.\.\. on Commit \{ (oid|message|history\(first: (\d+)\))', selection)
+        if not asked or len(asked) != selection.count("object("):
+            return {"errors": [{"message": "Parse error"}]}
+        if len(asked) > 100 or any(int(first or 1) > 100 for *_, first in asked):
+            return {"data": {"repository": None}, "errors": [{"type": "EXCESSIVE_PAGINATION", "message": "over 100"}]}
+        found, errors = {}, []
+        for alias, sha, field, first in asked:
+            if not re.fullmatch("[0-9a-f]{40}", sha):
+                errors.append({"message": f"Argument 'oid' on Field 'object' has an invalid value ({sha})"})
+            commit, chain = self.commits.get(sha), []
+            if commit is None:  # GitHub answers null, without an error
+                found[alias] = None
+                continue
+            while sha and len(chain) < int(first or 1):
+                parents = self.commits[sha]["parents"]
+                chain.append({"oid": sha, "message": self.commits[sha]["message"],
+                              "parents": {"nodes": [{"oid": oid} for oid in parents]}})
+                sha = parents[0] if parents else None
+            found[alias] = {"history": {"nodes": chain}} if first else {field: chain[0][field]}
+        return {"errors": errors} if errors else {"data": {"repository": found}}
+
+    def request(self, method, path, body, pages):
+        if method == "QUERY":
+            assert path == "graphql"
+            answer = self.query(body)
+            return self.spoil(answer) if self.spoil else answer
+        if method == "GET":
+            if path == "ref/heads/dev":
+                return {"object": {"sha": "dev"}}
+            if path == "commits/dev":
+                return {"tree": {"sha": "tree"}}
+            if path.startswith("commits/"):
+                return self.commits[path[8:]]
+            assert pages and path.startswith("matching-refs/")
+            return [[{"ref": ref, "object": {"sha": sha}} for ref, sha in self.refs.items()
+                     if ref.startswith(path.removeprefix("matching-"))]]
+        if method == "POST" and path == "commits":
+            assert body["tree"] == "tree" and "\n" not in body["message"]
+            sha = f"{len(self.commits) + 1:040x}"
+            self.commits[sha] = body
+            return {"sha": sha}
+        if method == "POST" and path == "refs":
+            path = body["ref"]
+            if path in self.refs:
+                if self.swallow:
+                    return {"object": {"sha": body["sha"]}}
+                raise Conflict("exists")
+        elif method == "PATCH":
+            assert body["force"] is False
+            ancestor = body["sha"]
+            while ancestor != self.refs[path]:
+                parents = self.commits[ancestor]["parents"]
+                if not parents:
+                    if self.swallow:
+                        return {"object": {"sha": body["sha"]}}
+                    raise Conflict("not fast-forward")
+                ancestor, = parents
+        else:
+            raise AssertionError((method, path))
+        self.refs[path] = body["sha"]
+        return {"object": {"sha": body["sha"]}}
+
+
+class Races(unittest.TestCase):
+    def setUp(self):
+        patched(self, CONFIRM=0)
+        self.git = Git()
+        self.records = Records(self.git)
+        self.clock = START
+        self.a, self.b, self.c = [
+            Lease(self.records, "job", module["identity"]("job", run), lambda: self.clock)
+            for run in "abc"]
+
+    def tearDown(self):
+        self.assertNotIn("DELETE", self.git.methods)
+
+    def test_simultaneous_takes(self):
+        for _ in range(2):  # missing ref, then a released ref
+            barrier = threading.Barrier(2)
+            append = self.records.append
+
+            def race(*args):
+                barrier.wait(timeout=5)
+                append(*args)
+
+            def take(lease):
+                try:
+                    lease.take()
+                    return lease
+                except Busy:
+                    return None
+
+            with patch.object(self.records, "append", race), ThreadPoolExecutor(2) as pool:
+                winner, = filter(None, pool.map(take, (self.a, self.b)))
+            self.assertEqual(self.records.current("locks/job")[1]["run"], winner.owner["run"])
+            winner.release()
+            self.assertEqual(self.records.current("locks/job")[1]["state"], "released")
+
+    def race(self):
+        """a and b take at once: both have read before either writes. The winner."""
+        barrier = threading.Barrier(2)
+        append = self.records.append
+
+        def together(*args):
+            barrier.wait(timeout=5)
+            append(*args)
+
+        def take(lease):
+            try:
+                lease.take()
+                return lease
+            except Busy:
+                return None
+
+        with patch.object(self.records, "append", together), ThreadPoolExecutor(2) as pool:
+            winners = list(filter(None, pool.map(take, (self.a, self.b))))
+        self.assertEqual(len(winners), 1, [lease.owner["run"] for lease in winners])
+        return winners[0]
+
+    def test_two_takes_that_are_both_answered_with_success(self):
+        """GitHub answers both writes of one moment with success and keeps one."""
+        for case in ("missing", "released", "stale"):
+            with self.subTest(case):
+                self.setUp()
+                if case != "missing":
+                    self.c.take()
+                if case == "released":
+                    self.c.release()
+                if case == "stale":
+                    self.clock += timedelta(minutes=31)
+                self.git.swallow = True
+                winner = self.race()
+                head = self.records.current("locks/job")[1]
+                self.assertEqual((head["run"], head["state"]), (winner.owner["run"], "held"))
+
+    def test_age_is_since_beat(self):
+        self.a.take()
+        for _ in range(3):
+            self.clock += timedelta(minutes=30)
+            with self.assertRaises(Busy):
+                self.b.take()
+            self.a.beat()
+        self.clock += timedelta(minutes=31)
+        self.b.take()
+        with self.assertRaises(Lost):
+            self.a.beat()
+
+    def test_interleaving(self):
+        self.a.take()
+        append = self.records.append
+
+        def paused(path, parent, record):
+            if record["state"] == "released":
+                self.clock += timedelta(minutes=31)
+                self.b.take()
+            append(path, parent, record)
+
+        with patch.object(self.records, "append", paused), self.assertRaises(Lost):
+            self.a.release()
+        self.assertEqual(self.records.current("locks/job")[1]["run"], "b")
+        with self.assertRaises(Busy):
+            self.c.take()
+
+    def test_records(self):
+        for n, outcome in enumerate(module["OUTCOMES"]):
+            owner = module["identity"]("job", str(n))
+            self.records.record(owner, outcome, "summary")
+            self.records.record(owner, "error", "duplicate")
+            record, = self.records.listing().values()
+            self.assertEqual(record["outcome"], outcome)
+            self.assertEqual(record["summary"], "summary")
+            self.assertTrue(module["parse"](record["ended"]))
+        self.assertEqual(len(self.git.commits), len(module["OUTCOMES"]))
+
+    def test_resume_during_beat_refreshes_before_write(self):
+        self.a.take()
+        append = self.records.append
+        count = 0
+
+        def suspend(*args):
+            nonlocal count
+            count += 1
+            if count == 1:
+                self.clock += timedelta(minutes=5)
+            append(*args)
+
+        with patch.object(self.records, "append", suspend):
+            self.a.beat()
+        self.assertEqual(count, 2)
+        self.assertEqual(module["parse"](self.records.current("locks/job")[1]["beat"]), self.clock)
+
+    def test_run_heartbeats_and_returns_status(self):
+        self.a.take()
+        code = self.a.run([sys.executable, "-c", "import time; time.sleep(.15); exit(7)"], interval=.03)
+        self.assertEqual(code, 7)
+        self.assertGreater(len(self.git.commits), 2)
+
+    def test_run_kills_group_on_lost_beat(self):
+        with tempfile.TemporaryDirectory() as root:
+            ready = Path(root) / "ready"
+            marker = Path(root) / "survived"
+            # Both processes ignore TERM. Either survivor writes the marker.
+            script = """
+import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if not os.fork():
+    Path(sys.argv[1]).touch()
+time.sleep(.6)
+Path(sys.argv[2]).touch()
+"""
+            self.a.take()
+            attempt = self.a.attempt
+
+            def heartbeat(state):
+                if ready.exists():
+                    self.clock += timedelta(minutes=31)
+                    self.b.take()
+                attempt(state)
+
+            with patch.object(self.a, "attempt", heartbeat), self.assertRaises(Lost):
+                self.a.run([sys.executable, "-c", script, str(ready), str(marker)], interval=.03, grace=.05)
+            time.sleep(.7)
+            self.assertTrue(ready.exists())
+            self.assertFalse(marker.exists())
+
+
+class Confirm(unittest.TestCase):
+    """docs/pipeline.md: a take waits and reads the ref again."""
+
+    def setUp(self):
+        patched(self, CONFIRM=0, CONFIRM_RETRY=.01, say=lambda text: None)
+        self.git = Git()
+        self.git.mutex = threading.RLock()  # a fault may itself write
+        self.records = Records(self.git)
+        self.clock = START
+        self.a, self.b = [Lease(self.records, "job", module["identity"]("job", run), lambda: self.clock)
+                          for run in "ab"]
+
+    def record(self):
+        return self.records.current("locks/job")[1]
+
+    def writes(self):
+        return [path for method, path in self.git.requests if method != "GET" and path.startswith("refs")]
+
+    def overwrite(self, **fields):
+        """Replace the record at the ref, as a write that GitHub lets through would."""
+        sha = self.git.refs["refs/pipeline/locks/job"]
+        self.records.append("locks/job", sha, dict(self.record(), **fields))
+
+    def during_the_pause(self, action):
+        """Call `action(seconds)` in place of the pause."""
+        return patch.object(time, "sleep", action)
+
+    def reads(self, action):
+        """Call `action(n)` before the n-th read of the ref after the take's write."""
+        count = 0
+
+        def fault(method, path, body):
+            nonlocal count
+            if self.writes() and method == "GET" and path.startswith("matching-refs/"):
+                count += 1
+                action(count)
+        self.git.fault = fault
+
+    def test_a_take_reads_the_ref_after_its_write(self):
+        for case in ("a lease that does not exist", "a stale lease"):
+            with self.subTest(case):
+                self.setUp()
+                if case == "a stale lease":
+                    self.b.take()
+                    self.clock += timedelta(minutes=31)
+                    self.git.requests.clear()
+                self.a.take()
+                write = self.git.requests.index(("POST", "refs") if case != "a stale lease"
+                                                else ("PATCH", "refs/pipeline/locks/job"))
+                after = self.git.requests[write + 1:]
+                self.assertEqual([method for method, _ in after], ["GET", "GET"])
+                self.assertTrue(after[0][1].startswith("matching-refs/"), after)
+                self.assertEqual((self.record()["run"], self.record()["state"]), ("a", "held"))
+
+    def test_the_pause_comes_between_the_write_and_the_read(self):
+        """A write of another run that lands within the five seconds is seen."""
+        paused = []
+
+        def other(seconds):
+            paused.append((seconds, self.writes()))
+            self.overwrite(run="b")
+
+        with times(CONFIRM=5), self.during_the_pause(other), self.assertRaises(Busy):
+            self.a.take()
+        self.assertEqual(paused, [(5, ["refs"])])
+        self.assertEqual((self.record()["run"], self.record()["state"]), ("b", "held"))
+        self.assertEqual(len(self.writes()), 2)  # of `a` only the take: the other's lease is left alone
+
+    def test_the_beat_is_from_before_the_write(self):
+        def later(seconds):
+            self.clock += timedelta(seconds=seconds)
+
+        with times(CONFIRM=5), self.during_the_pause(later):
+            self.a.take()
+        self.assertEqual(self.clock, START + timedelta(seconds=5))
+        self.assertEqual(self.record()["beat"], module["timestamp"](START))
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_a_read_that_fails_once_and_then_answers(self):
+        def once(n):
+            if n == 1:
+                raise module["Unanswered"]("gh: HTTP 502")
+
+        self.reads(once)
+        self.a.take()
+        self.assertEqual(self.record()["run"], "a")
+        # And the read that then answers is judged like any other.
+        self.setUp()
+
+        def taken(n):
+            if n == 1:
+                self.git.fault = None
+                self.overwrite(run="b")
+                raise module["Unanswered"]("gh: HTTP 502")
+
+        self.reads(taken)
+        with self.assertRaises(Busy):
+            self.a.take()
+
+    def test_a_read_that_never_answers(self):
+        tries = []
+
+        def never(n):
+            tries.append(n)
+            raise module["Unanswered"]("gh: HTTP 502")
+
+        self.reads(never)
+        begin = time.monotonic()
+        with times(CONFIRM_PATIENCE=.2), self.assertRaisesRegex(RuntimeError, "could not be confirmed.*HTTP 502") as caught:
+            self.a.wait(60)  # no retry of the take: this is not "busy"
+        self.assertNotIsInstance(caught.exception, (Busy, Lost, module["Unanswered"]))
+        self.assertTrue(.15 < time.monotonic() - begin < 15)
+        self.assertGreater(len(tries), 1)
+        self.assertEqual(self.writes(), ["refs"])  # nothing is done under the lease
+
+    def test_a_record_that_does_not_confirm(self):
+        """No ref to be seen, or this run's record that no longer holds the lease."""
+        self.git.after = lambda method, path, body: path == "refs" and self.git.refs.clear()
+        with times(CONFIRM_PATIENCE=.05), self.assertRaisesRegex(RuntimeError, "the ref is not there"):
+            self.a.take()
+        self.setUp()
+        with self.during_the_pause(lambda seconds: self.overwrite(state="released")), \
+                self.assertRaisesRegex(RuntimeError, "the record is released"):
+            self.a.take()
+
+    def test_an_interrupted_pause_releases_the_lease(self):
+        """A signal to a script that takes a lease itself (ci/janitor, ci/merge-reviewed)."""
+        for signalled in (SystemExit, KeyboardInterrupt):
+            with self.subTest(signalled.__name__):
+                self.setUp()
+
+                def interrupt(seconds):
+                    raise signalled
+
+                with self.during_the_pause(interrupt), self.assertRaises(signalled):
+                    self.a.take()
+                self.assertEqual((self.record()["run"], self.record()["state"]), ("a", "released"))
+        self.setUp()
+
+        def taken(seconds):
+            self.overwrite(run="b")
+            raise SystemExit
+
+        with self.during_the_pause(taken), self.assertRaises(SystemExit):
+            self.a.take()
+        self.assertEqual((self.record()["run"], self.record()["state"]), ("b", "held"))
+
+
+class Batches(unittest.TestCase):
+    """Reading many records takes few requests, and an incomplete answer is an error."""
+
+    def setUp(self):
+        self.git = Git()
+        self.records = Records(self.git)
+
+    def fill(self, count, path=None):
+        parent = None
+        for n in range(count):
+            sha = self.git.request("POST", "commits", dict(
+                tree="tree", parents=[parent] if parent else [],
+                message=json.dumps({"n": n, "summary": f"\u00fc \\\\ \"{n}\" \u2028"}, ensure_ascii=n % 2 == 0)), False)["sha"]
+            self.git.refs["refs/pipeline/" + (path or f"runs/job/v/h{n}")] = sha
+            parent = sha if path else None
+
+    def test_listing_in_batches(self):
+        for count, queries in ((0, 0), (1, 1), (100, 1), (101, 2), (250, 3)):
+            with self.subTest(count=count):
+                self.setUp()
+                self.fill(count)
+                self.git.refs["refs/pipeline/probes/x"] = "gone"  # neither a lock nor a run record
+                expected = {name.removeprefix("refs/pipeline/"): json.loads(self.git.commits[sha]["message"])
+                            for name, sha in self.git.refs.items() if "/probes/" not in name}
+                self.git.methods.clear()
+                self.assertEqual(self.records.listing(), expected)
+                self.assertEqual(self.git.methods, ["GET"] + ["QUERY"] * queries)
+
+    def test_two_refs_to_one_record(self):
+        self.fill(1)
+        self.git.refs["refs/pipeline/runs/job/v/other"] = self.git.refs["refs/pipeline/runs/job/v/h0"]
+        self.assertEqual(len(self.records.listing()), 2)
+
+    def test_incomplete_answers(self):
+        def lacking(answer):
+            del answer["data"]["repository"]["o7"]
+            return answer
+
+        def null(answer):
+            answer["data"]["repository"]["o7"] = None
+            return answer
+
+        def errors(answer):
+            return dict(answer, errors=[{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}])
+
+        self.fill(120)
+        for spoil in (lacking, null, errors, lambda answer: {"data": {"repository": None}}, lambda answer: {}):
+            self.git.spoil = spoil
+            with self.assertRaisesRegex(RuntimeError, "missing from|answered with errors"):
+                self.records.listing()
+        self.git.spoil = None
+        self.git.refs["refs/pipeline/locks/x"] = "f" * 40  # GitHub answers null for it
+        with self.assertRaisesRegex(RuntimeError, "f{40} is missing"):
+            self.records.listing()
+
+    def test_history_reads_only_as_far_as_the_caller_goes(self):
+        self.fill(250, "runs/job/v/h")
+        self.fill(1, "runs/job/v/h-longer")
+        self.git.methods.clear()
+        history = self.records.history("runs/job/v/h")
+        self.assertEqual([next(history)["n"] for _ in range(100)], list(range(249, 149, -1)))
+        self.assertEqual(self.git.methods, ["GET", "QUERY"])
+        self.assertEqual([record["n"] for record in history], list(range(149, -1, -1)))
+        self.assertEqual(self.git.methods, ["GET"] + ["QUERY"] * 3)
+        self.assertEqual(list(self.records.history("runs/none")), [])
+
+    def test_incomplete_history(self):
+        def cut(answer):  # from the middle, as if a record were left out
+            answer["data"]["repository"]["o0"]["history"]["nodes"][1:2] = []
+            return answer
+
+        def empty(answer):
+            answer["data"]["repository"]["o0"]["history"]["nodes"] = []
+            return answer
+
+        self.fill(5, "runs/job/v/h")
+        for spoil in (cut, empty):
+            self.git.spoil = spoil
+            with self.assertRaisesRegex(RuntimeError, "missing from"):
+                list(self.records.history("runs/job/v/h"))
+
+
+# What `gh api` 2.107 prints (tried against a local server, and without a network).
+NOT_ANSWERED = (
+    "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com",
+    'Get "https://api.github.com/repos/o/n/git/ref/heads/dev": dial tcp 140.82.121.6:443: i/o timeout',
+    'Patch "https://api.github.com/x": read tcp 10.0.0.2:49188->140.82.121.6:443: read: connection reset by peer',
+    'Post "https://api.github.com/x": EOF', "unexpected EOF", "gh: HTTP 502", "gh: HTTP 504",
+    "gh: Service Unavailable (HTTP 503)", "gh: Server Error (HTTP 500)",
+    "gh: API rate limit exceeded for user ID 1. (HTTP 429)", "gh: HTTP 429",
+    "gh: API rate limit exceeded for user ID 1. If you reach out to GitHub Support for help, please include the "
+    "request ID A:1 and timestamp 2026-12-27 16:22:01 UTC. (HTTP 403)",
+    "gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)")
+ANSWERED = (
+    "gh: Resource not accessible by integration (HTTP 403)", "gh: Bad credentials (HTTP 401)",
+    "gh: Not Found (HTTP 404)", "gh: Update is not a fast forward (HTTP 422)", "gh: HTTP 403",
+    "gh: No commit found for SHA: 5025035025 (HTTP 422)", "gh api failed", "",
+    "To get started with GitHub CLI, please run:  gh auth login")
+
+
+class Unanswered(unittest.TestCase):
+    """docs/pipeline.md, Beating and losing: a beat without an answer is
+    no lost lock; every other failure is."""
+
+    def setUp(self):
+        patched(self, CONFIRM=0)
+        self.git = Git()
+        self.clock = START
+        self.a, self.b, self.again = [
+            Lease(Records(self.git), "job", module["identity"]("job", run), lambda: self.clock) for run in "aba"]
+        self.a.take()
+        quiet = times(say=lambda text: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+
+    def record(self):
+        return self.a.records.current("locks/job")[1]
+
+    def command(self, seconds=30, code=7):
+        return [sys.executable, "-c", f"import time; time.sleep({seconds}); exit({code})"]
+
+    def beats(self, action):
+        """Call `action(n)` before the n-th beat of `run` after the first, once per beat."""
+        count = 0
+
+        def fault(method, path, body):
+            nonlocal count
+            if method == "GET" and path.startswith("matching-refs/"):
+                count += 1
+                if count > 1:
+                    action(count - 1)
+        self.git.fault = fault
+
+    def lost(self, within=15, **options):
+        """`run` ends with Lost and leaves no command behind, long before that ends by itself."""
+        started = []
+        popen = subprocess.Popen
+
+        def start(*args, **kwargs):
+            started.append(popen(*args, **kwargs))
+            return started[-1]
+
+        begin = time.monotonic()
+        with patch.object(subprocess, "Popen", start), self.assertRaises(Lost) as caught:
+            self.a.run(self.command(), **dict(dict(interval=.03, retry=60, grace=.05), **options))
+        self.assertLess(time.monotonic() - begin, within)
+        self.assertTrue(self.a.lost)
+        self.assertEqual([child.returncode for child in started], [-15])
+        return str(caught.exception)
+
+    def test_what_gh_prints(self):
+        for text in NOT_ANSWERED:
+            self.assertTrue(module["unanswered"](text), text)
+        for text in ANSWERED:
+            self.assertFalse(module["unanswered"](text), text)
+
+    def test_the_error_of_a_request(self):
+        """From gh's exit status and stderr to the class of the error, for the registry too."""
+        kinds = module["Unanswered"], module["RegistryError"]
+        for texts, passing in ((NOT_ANSWERED, True), (ANSWERED, False)):
+            for text in texts:
+                done = subprocess.CompletedProcess([], 1, "", text)
+                with self.subTest(text=text), patch.dict(module["api"].__globals__, execute=lambda *_: done):
+                    for call in (lambda: module["api"]("PATCH", "refs/pipeline/x", {}), module["read_registry"]):
+                        with self.assertRaises(Exception) as caught:
+                            call()
+                        self.assertEqual(isinstance(caught.exception, kinds[0]), passing)
+                    self.assertIsInstance(caught.exception, kinds[1])
+
+    def test_a_request_ends_in_time(self):
+        slow = [sys.executable, "-c", "import time; time.sleep(30)"]
+        execute, begin = module["execute"], time.monotonic()
+        with self.assertRaisesRegex(module["Unanswered"], "no answer in 0.2 s"):
+            execute(slow, .2)
+        # A clock that jumps while a request is under way, as after a suspension.
+        mark = module["Mark"](lambda: self.clock)
+        jump = threading.Timer(.2, lambda: setattr(self, "clock", START + timedelta(minutes=20)))
+        jump.start()
+        with times(SLICE=.05), module["until"](lambda: mark.age() >= 1200), self.assertRaises(module["Unanswered"]):
+            execute(slow, 30)
+        self.assertLess(time.monotonic() - begin, 10)
+        # More input and output than a pipe holds, over several looks at the clock.
+        echo = "import sys, time; t = sys.stdin.read(); time.sleep(.2); sys.stdout.write(t)"
+        with times(SLICE=.05):
+            self.assertEqual(execute([sys.executable, "-c", echo], 30, "x" * 300_000).stdout, "x" * 300_000)
+
+    def test_run_goes_on_without_an_answer(self):
+        def unreachable(n):
+            if n <= 3:
+                raise module["Unanswered"]("gh: HTTP 502")
+        self.beats(unreachable)
+        self.assertEqual(self.a.run(self.command(1), interval=.03, retry=.03), 7)
+        self.assertFalse(self.a.lost)
+        self.assertEqual((self.record()["state"], self.record()["run"]), ("held", "a"))
+        self.assertGreater(len(self.git.commits), 3)
+        self.a.release()
+
+    def test_every_other_error_is_a_lost_lock(self):
+        def invalid(_):
+            module["parse_registry"]("identity = ")
+
+        def raising(error):
+            def fault(_):
+                raise error
+            return fault
+
+        for fault in (invalid, raising(IdentityError("error: the App's permissions are wrong")),
+                      raising(RuntimeError("gh: Not Found (HTTP 404)")), raising(KeyError("message"))):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.beats(fault)
+                self.lost()
+
+    def test_a_failed_token_check_is_not_unanswered(self):
+        # Even if it failed because GitHub did not answer pipeline-token.
+        def mint(text):
+            raise module["Unanswered"]("HTTP 502")
+        with self.assertRaises(IdentityError) as caught:
+            Identity(lambda: registry("verify"), mint).env(True)
+        self.assertNotIsInstance(caught.exception, module["Unanswered"])
+
+    def test_a_takeover_ends_the_run_at_the_next_beat(self):
+        def taken(n):
+            self.git.fault = None
+            _, old = self.a.records.current("locks/job")
+            sha = self.git.refs["refs/pipeline/locks/job"]
+            self.b.records.append("locks/job", sha, dict(old, run="b"))
+        self.git.mutex = threading.RLock()
+        self.beats(taken)
+        self.lost()
+        self.assertEqual(self.record()["run"], "b")
+
+    def test_the_limit(self):
+        def unreachable(_):
+            raise module["Unanswered"]("gh: HTTP 502")
+        self.beats(unreachable)
+        begin = time.monotonic()
+        with times(LIMIT=.5):
+            self.assertIn("no beat has landed for", self.lost(retry=.03))
+        self.assertGreaterEqual(time.monotonic() - begin, .5)
+        # A clock that is set back does not extend it.
+        self.setUp()
+
+        def set_back(_):
+            self.clock -= timedelta(hours=1)
+            raise module["Unanswered"]("gh: HTTP 502")
+        self.beats(set_back)
+        with times(LIMIT=.5):
+            self.lost(retry=.03)
+
+    def test_a_clock_that_jumps_forward_ends_the_run(self):
+        # As a machine that was suspended sees it, between two beats and with GitHub in reach.
+        jump = threading.Timer(.2, lambda: setattr(self, "clock", START + timedelta(minutes=20)))
+        jump.start()
+        with times(SLICE=.05):
+            self.assertIn("no beat has landed for", self.lost(interval=300))
+        self.assertEqual(self.record()["beat"], module["timestamp"](START))
+        # A shorter jump makes the next beat due at once.
+        self.setUp()
+        jump = threading.Timer(.2, lambda: setattr(self, "clock", START + timedelta(minutes=19)))
+        jump.start()
+        with times(SLICE=.05):
+            self.assertEqual(self.a.run(self.command(1.5), interval=300), 7)
+        self.assertEqual(self.record()["beat"], module["timestamp"](START + timedelta(minutes=19)))
+
+    def answer_lost(self, times=1):
+        """The next `times` changes of the ref land, but their answers are lost."""
+        def after(method, path, body):
+            nonlocal times
+            if method == "PATCH" and times:
+                times -= 1
+                raise module["Unanswered"]("unexpected EOF")
+        self.git.after = after
+
+    def test_a_beat_that_landed_without_an_answer(self):
+        self.answer_lost()
+        self.clock += timedelta(minutes=1)
+        with self.assertRaises(module["Unanswered"]):
+            self.a.attempt("held")
+        landed = self.git.refs["refs/pipeline/locks/job"]
+        self.assertIsNone(self.a.landed)
+        self.clock += timedelta(minutes=1)
+
+        def unreachable(method, path, body):  # the read passes, the write does not
+            if method == "POST":
+                raise module["Unanswered"]("gh: HTTP 502")
+        self.git.fault = unreachable
+        with self.assertRaises(module["Unanswered"]):
+            self.a.attempt("held")
+        self.assertEqual(self.a.landed.wall, START + timedelta(minutes=1))  # counted from its record
+        self.git.fault = None
+        self.a.attempt("held")
+        head = self.git.refs["refs/pipeline/locks/job"]
+        self.assertEqual(self.git.commits[head]["parents"], [landed])
+        self.assertEqual(self.a.landed.wall, self.clock)
+
+    def test_run_outlasts_the_limit_if_its_beats_land_without_answers(self):
+        self.a.beat()
+        self.answer_lost(times=10**6)
+        with times(LIMIT=1.5, PAUSE=.01), patch.object(self.a, "beat", lambda patience: None):
+            self.assertEqual(self.a.run(self.command(4), interval=.03, retry=.03), 7)
+
+    def test_a_beat_that_lands_late(self):
+        """The ref moves between the read of a beat and its write."""
+        def moved_by(lease):
+            def fault(method, path, body):
+                if method == "PATCH":
+                    self.git.fault = None
+                    old = json.loads(self.git.commits[self.git.refs["refs/pipeline/locks/job"]]["message"])
+                    lease.records.append("locks/job", self.git.refs["refs/pipeline/locks/job"],
+                                         dict(old, run=lease.owner["run"], note="late"))
+            self.git.mutex = threading.RLock()
+            self.git.fault = fault
+
+        for state in ("held", "released"):  # by an earlier beat, or one of another process of this run
+            with self.subTest(state=state):
+                self.setUp()
+                moved_by(self.again)
+                self.a.update(state)
+                self.assertEqual((self.record()["state"], self.record()["note"]), (state, "late"))
+        self.setUp()
+        moved_by(self.b)
+        with self.assertRaises(Lost):
+            self.a.update("held")
+        self.assertEqual(self.record()["run"], "b")
+
+    def test_a_refusal_that_no_beat_of_ours_explains(self):
+        def refuse(method, path, body):
+            if method == "PATCH":
+                raise Conflict("gh: Update is not a fast forward (HTTP 422)")
+        self.git.fault = refuse
+        with self.assertRaises(Lost):
+            self.a.beat(60)
+        self.assertEqual(self.git.methods.count("PATCH"), 1)
+
+    def test_a_refusal_that_cannot_be_looked_into_is_a_lost_lock(self):
+        def fault(method, path, body):
+            if method == "PATCH":
+                self.git.fault = down
+                raise Conflict("gh: Update is not a fast forward (HTTP 422)")
+
+        def down(*_):
+            raise module["Unanswered"]("gh: HTTP 502")
+        self.git.fault = fault
+        with self.assertRaisesRegex(Lost, "fast forward"):
+            self.a.beat(60)
+
+    def test_a_release_that_landed_without_an_answer(self):
+        self.answer_lost()
+        with times(PAUSE=.01):
+            self.a.release(5)
+        self.assertEqual(self.record()["state"], "released")
+        commits = len(self.git.commits)
+        with self.assertRaises(Lost):  # a second release is refused as before
+            self.again.release(5)
+        self.assertEqual(len(self.git.commits), commits)
+
+    def test_patience_of_the_single_commands(self):
+        def fault(method, path, body):
+            nonlocal left
+            left -= 1
+            if left >= 0:
+                raise module["Unanswered"]("gh: HTTP 502")
+        self.git.fault = fault
+        with times(PAUSE=.05):
+            left = 2
+            self.a.beat(5)
+            left = 10**6
+            begin = time.monotonic()
+            with self.assertRaisesRegex(Lost, "HTTP 502"):
+                self.a.beat(.5)
+            self.assertTrue(.3 < time.monotonic() - begin < 15)
+            self.assertTrue(self.a.lost)
+        with times(PAUSE=.05, PATIENCE=.2), patch.object(subprocess, "Popen", side_effect=AssertionError), \
+                self.assertRaises(Lost):
+            self.again.run(["true"])  # the first beat of `run`: the command never starts
+        # A caller within another script that asks for no patience has none (ci/janitor, ci/merge-reviewed).
+        other = Lease(self.a.records, "job", self.a.owner)
+        left, asked = 1, len(self.git.requests)
+        with self.assertRaises(Lost):
+            other.beat()
+        self.assertEqual((len(self.git.requests) - asked, other.lost), (1, True))
+
+
+class Input(unittest.TestCase):
+    """What a command run by `execute` reads from its standard input."""
+    # Reads it all, a while after it has started, and says what it got.
+    DIGEST = ("import hashlib, sys, time; time.sleep(float(sys.argv[1])); "
+              "print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())")
+
+    def read_by_the_command(self, input, late=0):
+        done = module["execute"]([sys.executable, "-c", self.DIGEST, str(late)], 30, input)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def test_a_late_reader_gets_all_the_input(self):
+        # More than a pipe holds, and the reader starts after several looks at the clock:
+        # Python 3.11 then never sent the rest through a pipe.
+        text = "gr\u00fcn \u2603 \U0001d11e \r\n" * 30_000
+        with times(SLICE=.05):
+            self.assertEqual(self.read_by_the_command(text, late=.5), hashlib.sha256(text.encode()).hexdigest())
+
+    def test_exactly_the_input(self):
+        for input in ("gr\u00fcn \u2603 \U0001d11e \r\n\0 no newline at the end", "", None):
+            with self.subTest(input=input):
+                self.assertEqual(self.read_by_the_command(input), hashlib.sha256((input or "").encode()).hexdigest())
+
+    def test_a_command_that_does_not_read_is_still_ended(self):
+        started = []
+        popen = subprocess.Popen
+
+        def start(*args, **kwargs):
+            started.append(popen(*args, **kwargs))
+            return started[-1]
+
+        execute, unanswered = module["execute"], module["Unanswered"]
+        deaf = [sys.executable, "-c", "import time; time.sleep(30)"]
+        text, begin = "x" * 300_000, time.monotonic()
+        with patch.object(subprocess, "Popen", start), times(SLICE=.05):
+            with self.assertRaisesRegex(unanswered, "no answer in 0.2 s"):
+                execute(deaf, .2, text)
+            asked = time.monotonic()
+            with module["until"](lambda: time.monotonic() - asked >= .2), \
+                    self.assertRaisesRegex(unanswered, "no answer within the time limit"):
+                execute(deaf, 30, text)
+        self.assertLess(time.monotonic() - begin, 10)
+        self.assertEqual([child.returncode for child in started], [-9, -9])
+
+
+class Stages(unittest.TestCase):
+    """Who writes the lock and run-record refs (docs/pipeline.md, Job identity)."""
+
+    def identity(self, text, fail=None):
+        self.reads, self.mints, self.clock = 0, [], START
+
+        def read():
+            self.reads += 1
+            return text
+
+        def mint(registry_text):
+            self.mints.append(registry_text)
+            if fail:
+                raise RuntimeError(fail)
+            return f"ghs_token{len(self.mints)}"
+        return Identity(read, mint, lambda: self.clock)
+
+    def test_owner_writes_with_the_ambient_login(self):
+        ident = self.identity(registry())
+        self.assertIsNone(ident.env(False))
+        self.assertIsNone(ident.env(True))
+        self.assertEqual((self.mints, ident.for_record()), ([], {"identity": "owner"}))
+
+    def test_verify_mints_for_writes_only_and_rereads_the_registry(self):
+        ident = self.identity(registry("verify"))
+        self.assertIsNone(ident.env(False))
+        self.assertEqual(self.mints, [])
+        self.assertEqual(ident.env(True)["GH_TOKEN"], "ghs_token1")
+        self.assertEqual(ident.env(True)["GH_TOKEN"], "ghs_token1")
+        self.assertEqual((self.reads, self.mints), (3, [registry("verify")]))
+        self.clock += timedelta(minutes=50)  # tokens last an hour: mint a fresh one in time
+        self.assertEqual(ident.env(True)["GH_TOKEN"], "ghs_token2")
+        self.assertEqual(ident.for_record(), {"identity": "verify", "identity_check": "ok"})
+
+    def test_failed_check_stops_writes_but_is_recorded_until_the_app_writes(self):
+        for text, recorded in ((registry("verify"), True), (registry("app", "2026-12-21T00:00:01Z"), True),
+                               (registry("app", "2026-12-21T00:00:00Z"), False)):
+            with self.subTest(text=text):
+                ident = self.identity(text, fail="the App's permissions are wrong: issues: read")
+                with self.assertRaisesRegex(IdentityError, "permissions are wrong"):
+                    ident.env(True)
+                if recorded:
+                    labels = ident.for_record()
+                    self.assertEqual(labels["identity_check"], "error: the App's permissions are wrong: issues: read")
+                    self.assertIsNone(ident.env(True))  # the record goes out with the ambient login
+                else:
+                    with self.assertRaises(IdentityError):
+                        ident.for_record()
+
+    def test_records_carry_the_identity_check(self):
+        git = Git()
+        ident = self.identity(registry("verify"))
+        records = Records(git, ident)
+        records.record(module["identity"]("job", "r"), "done", "summary")
+        record, = records.listing().values()
+        self.assertEqual((record["identity"], record["identity_check"]), ("verify", "ok"))
+
+
+# The CLI uses gh. Only replace its transport, keeping the GitHub request
+# paths, methods, pagination and JSON bodies visible to the fake server.
+GH = r'''#!/usr/bin/env python3
+import json, os, sys, time
+args = sys.argv[1:]
+if os.environ.get("TEST_LOG"):
+    open(os.environ["TEST_LOG"], "a").write(args[1] + "\n")
+if args[0] == "api" and args[1].endswith("/contents/pipeline/registry.toml?ref=dev"):
+    import base64
+    if os.environ.get("TEST_REGISTRY_FAIL"):
+        sys.exit("gh: Bad Gateway (HTTP 502)")
+    text = os.environ.get("TEST_REGISTRY", 'owner = "owner"\nidentity = "owner"\n[app]\nid = 0\ninstallation = 0\nbot = "b[bot]"\n')
+    print(json.dumps({"content": base64.b64encode(text.encode()).decode()}))
+    sys.exit(0)
+records = args[:2] == ["api", "graphql"] and "object(oid:" in args[-1]
+if records or args[0] == "api" and "/git/" in args[1]:
+    import urllib.request, urllib.error
+    if records:
+        if args[2:7] != ["-F", "owner={owner}", "-F", "repo={repo}", "-f"]:
+            sys.exit("expected the {owner} and {repo} placeholders")
+        method, path, data = "QUERY", "graphql", json.dumps(args[7].split(") { ", 2)[2]).encode()
+    else:
+        method, path = args[args.index("--method")+1], args[1].split("/git/")[1]
+        data = None
+        if "--input" in args:
+            time.sleep(float(os.environ.get("TEST_LATE", "0")))
+            data = sys.stdin.buffer.read()
+    headers = {"Pages": str("--paginate" in args and "--slurp" in args), "Token": os.environ.get("GH_TOKEN", "")}
+    request = urllib.request.Request(os.environ["TEST_API"] + path, data, headers, method=method)
+    try:
+        answer = urllib.request.urlopen(request).read().decode()
+    except urllib.error.HTTPError as e:  # with JSON `message` or without
+        sys.exit(f"gh: {e.reason} (HTTP {e.code})" if e.reason else f"gh: HTTP {e.code}")
+    except OSError as e:
+        sys.exit(f'{method.capitalize()} "https://api.github.com/{path}": {e}')
+    print(answer)
+    errors = json.loads(answer).get("errors") if records else None
+    sys.exit("gh: " + errors[0]["message"] if errors else 0)
+'''
+
+
+class Handler(BaseHTTPRequestHandler):
+    def handle_api(self):
+        data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.server.gate and self.command != "GET" and self.path.startswith("/refs"):
+            self.server.gate.wait(timeout=20)  # before the ref is written, outside the mutex
+        self.server.git.tokens.append((self.command, self.headers.get("Token")))
+        try:
+            result = self.server.git(self.command, self.path[1:], json.loads(data) if data else None,
+                                     self.headers["Pages"] == "True")
+        except Conflict:
+            self.send_error(422, "Update is not a fast forward")
+            return
+        except Refusal as refusal:
+            self.send_error(refusal.code, refusal.message)
+            return
+        except NoAnswer:
+            self.close_connection = True
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(result).encode())
+
+
+    do_GET = do_POST = do_PATCH = do_QUERY = handle_api
+
+    def log_message(self, *args):
+        pass
+
+
+def serve(test, kind=HTTPServer):
+    server = kind(("127.0.0.1", 0), Handler)
+    server.git = Git()
+    server.gate = None
+    test.server = server
+    thread = threading.Thread(target=server.serve_forever, args=(.02,))
+    thread.start()
+    test.addCleanup(server.server_close)
+    test.addCleanup(thread.join)
+    test.addCleanup(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}/", server.git
+
+
+class Command(unittest.TestCase):
+    def setUp(self):
+        patched(self, CONFIRM=0)  # for the takes made here, in this process
+
+    def test_pipeline_lock_cli(self):
+        api, git = serve(self)
+        with tempfile.TemporaryDirectory() as root:
+            gh = Path(root) / "gh"
+            gh.write_text(GH)
+            gh.chmod(0o755)
+            # Inject time only in the test interpreter, with no production
+            # clock override that could prematurely expire a live lease.
+            (Path(root) / "pipeline-lock").write_text(shortened())
+            shim = Path(root) / "sitecustomize.py"
+            shim.write_text("""import datetime, os
+class Clock(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls.fromtimestamp(int(os.environ["TEST_CLOCK"]), tz)
+datetime.datetime = Clock
+""")
+            clock = int(START.timestamp())
+
+            def cli(run, *args, status=0):
+                env = dict(os.environ, PATH=root + os.pathsep + os.environ["PATH"], TEST_API=api,
+                           PIPELINE_RUN=run, PYTHONPATH=root, TEST_CLOCK=str(clock))
+                done = subprocess.run([sys.executable, f"{root}/pipeline-lock", *args], env=env, text=True,
+                                      capture_output=True, timeout=15)
+                self.assertEqual(done.returncode, status, done.stderr)
+                return done.stdout
+
+            cli("A", "take", "job")
+            clock += 300
+            cli("A", "beat", "job")
+            cli("B", "take", "job", status=4)
+            clock += 31 * 60
+            cli("B", "take", "job")
+            cli("A", "beat", "job", status=3)
+            cli("A", "release", "job", status=3)
+            self.assertEqual(json.loads(cli("B", "list"))["locks/job"]["run"], "B")
+            cli("B", "run", "job", "--", sys.executable, "-c", "exit(8)", status=8)
+            cli("B", "release", "job")
+            cli("B", "record", "job", "--outcome", "done")
+            self.assertEqual(Records(git).current("locks/job")[1]["state"], "released")
+            self.assertNotIn("DELETE", git.methods)
+
+
+    def install(self, root, api, source):
+        """`source` as pipeline-lock in `root`, with the fake gh: the environment to run it."""
+        (root / "gh").write_text(GH)
+        (root / "gh").chmod(0o755)
+        (root / "pipeline-lock").write_text(source)
+        return dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}", TEST_API=api,
+                    PIPELINE_RUN="A", TEST_LOG=str(root / "log"))
+
+    def test_two_processes_take_at_once(self):
+        """The race through the command line: both processes have read the ref before
+        either writes it, and GitHub answers both writes with success and keeps one."""
+        api, git = serve(self, ThreadingHTTPServer)
+        git.swallow = True
+        self.server.gate = threading.Barrier(2)
+        with tempfile.TemporaryDirectory() as root:
+            env = self.install(Path(root), api, shortened())
+            takes = {run: subprocess.Popen([sys.executable, f"{root}/pipeline-lock", "take", "job"],
+                                           env=dict(env, PIPELINE_RUN=run), text=True, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.PIPE) for run in "AB"}
+            done = {run: (child.communicate(timeout=60)[1], child.returncode) for run, child in takes.items()}
+        self.assertEqual(sorted(code for _, code in done.values()), [0, 4], done)
+        winner, = (run for run, (_, code) in done.items() if code == 0)
+        self.assertEqual([err for err, code in done.values() if code], ["pipeline-lock: Busy: locks/job\n"])
+        head = Records(git).current("locks/job")[1]
+        self.assertEqual((head["run"], head["state"]), (winner, "held"))
+
+    def test_a_take_that_cannot_be_confirmed(self):
+        """Through the command line: exit 1, not busy (4) and not a lost lock (3)."""
+        api, git = serve(self)
+        written = []
+
+        def unreadable(method, path, body):
+            if method == "POST" and path == "refs":
+                written.append(path)
+            elif written and path.startswith("matching-refs/"):
+                raise Refusal(502, "Bad Gateway")
+
+        git.fault = unreadable
+        with tempfile.TemporaryDirectory() as root:
+            env = self.install(Path(root), api, shortened(CONFIRM_PATIENCE=1, CONFIRM_RETRY=.1))
+            done = subprocess.run([sys.executable, f"{root}/pipeline-lock", "take", "job"], env=env, text=True,
+                                  capture_output=True, timeout=40)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("RuntimeError: locks/job: the take could not be confirmed", done.stderr)
+        self.assertIn("reading again", done.stderr)
+        self.assertEqual(written, ["refs"])
+
+    def test_list_in_few_requests(self):
+        api, git = serve(self)
+        for n in range(250):
+            path = f"locks/review-{n}" if n % 2 else f"runs/job/claude/h{n}"
+            sha = git("POST", "commits", dict(tree="tree", parents=[], message=json.dumps(
+                {"run": str(n), "summary": 'gr\u00fcn "\\\\" \u2028 ' + "x" * n}, separators=(",", ":"))))["sha"]
+            git("POST", "refs", dict(ref="refs/pipeline/" + path, sha=sha))
+        # As printed when every record was read by itself.
+        before = json.dumps({name.removeprefix("refs/pipeline/"): json.loads(git.commits[sha]["message"])
+                             for name, sha in git.refs.items()}, sort_keys=True) + "\n"
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            env = self.install(root, api, shortened())
+
+            def listed(spoil=None):
+                git.spoil = spoil
+                done = subprocess.run([sys.executable, str(root / "pipeline-lock"), "list"], env=env, text=True,
+                                      capture_output=True, timeout=60)
+                return done.returncode, done.stdout, done.stderr
+
+            self.assertEqual(listed(), (0, before, ""))
+            requests = (root / "log").read_text().splitlines()
+            self.assertEqual(len(requests), 5, requests)
+            self.assertEqual(requests.count("graphql"), 3)
+
+            def null(answer):
+                answer["data"]["repository"]["o9"] = None
+                return answer
+
+            for spoil, message in ((null, "is missing from GitHub's answer"),
+                                   (lambda answer: dict(answer, errors=[{"message": "Something went wrong"}]),
+                                    "Something went wrong")):
+                status, out, err = listed(spoil)
+                self.assertEqual((status, out), (1, ""))
+                self.assertIn(message, err)
+
+    def test_a_large_request_to_a_late_reader(self):
+        api, git = serve(self)
+        # More than a pipe holds (and less than Linux allows one argument), read by
+        # `gh` only after the real command has looked at its clock a few times.
+        summary = "gr\u00fcn " * 16_000
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            env = self.install(root, api, shortened())
+            done = subprocess.run([sys.executable, str(root / "pipeline-lock"), "record", "job", "--outcome", "done",
+                                   "--summary", summary], env=dict(env, TEST_LATE="2.5", PIPELINE_HOST="h",
+                                   PIPELINE_VENDOR="claude"), text=True, capture_output=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            record = Records(git).current("runs/job/claude/h")[1]
+            self.assertEqual((record["outcome"], record["summary"]), ("done", summary))
+            self.assertGreater(len(git.commits[git.refs["refs/pipeline/runs/job/claude/h"]]["message"]), 65536)
+
+    def wrapped(self, script, **seconds):
+        """`pipeline-lock run job -- python -c script <root>` with shortened times, started
+        with the lease held: (process, root, fake GitHub, records)."""
+        api, git = serve(self)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        env = self.install(root, api, shortened(INTERVAL=.2, SLICE=.05, GRACE=.3, **seconds))
+        records = Records(git)
+        Lease(records, "job", module["identity"]("job", "A")).take()
+        child = subprocess.Popen([sys.executable, str(root / "pipeline-lock"), "run", "job", "--",
+                                  sys.executable, "-c", script, str(root)], env=env, text=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(child.stderr.close)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        return child, root, git, records
+
+    def until(self, condition, seconds=40):
+        end = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.02)
+
+    def test_run_survives_a_rate_limit(self):
+        child, root, git, records = self.wrapped("""
+import sys, time
+from pathlib import Path
+Path(sys.argv[1], "ready").touch()
+while not Path(sys.argv[1], "end").exists():
+    time.sleep(.02)
+exit(7)
+""", LIMIT=60, RETRY=.2)
+        messages = ["API rate limit exceeded for user ID 1.", "You have exceeded a secondary rate limit."]
+        refused = []
+
+        def limited(method, path, body):
+            if (root / "ready").exists() and len(refused) < 4:
+                refused.append(path)
+                raise Refusal(403, messages[len(refused) % 2])
+
+        git.fault = limited
+        self.until(lambda: len(refused) == 4)
+        commits = len(git.commits)
+        self.until(lambda: len(git.commits) >= commits + 2)  # beats land again
+        (root / "end").touch()
+        _, err = child.communicate(timeout=40)
+        self.assertEqual(child.returncode, 7, err)
+        self.assertEqual(err.count("the command goes on"), 4, err)
+        self.assertIn("rate limit exceeded for user ID 1. (HTTP 403)", err)
+        self.assertEqual((records.current("locks/job")[1]["state"], records.current("locks/job")[1]["run"]), ("held", "A"))
+
+    # The command and its child both ignore TERM.
+    STUBBORN = """
+import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = os.fork()
+if child:
+    Path(sys.argv[1], "pids").write_text(f"{os.getpid()} {child}")
+    os.rename(Path(sys.argv[1], "pids"), Path(sys.argv[1], "ready"))
+time.sleep(120)
+"""
+
+    def gone(self, root):
+        def alive(pid):
+            # The CI image has no `ps`, macOS no /proc.
+            if Path("/proc/self/stat").exists():
+                try:
+                    state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].strip()
+                except (FileNotFoundError, ProcessLookupError):
+                    state = ""
+            else:
+                state = subprocess.run(["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True).stdout.strip()
+            return bool(state) and not state.startswith("Z")
+        pids = (root / "ready").read_text().split()
+        self.assertEqual(len(pids), 2)
+        self.until(lambda: not any(map(alive, pids)), 10)
+
+    def test_run_ends_at_the_limit(self):
+        for name in ("no answer", "a request under way"):
+            with self.subTest(name):
+                hanging = threading.Event()
+                self.addCleanup(hanging.set)
+                child, root, git, records = self.wrapped(self.STUBBORN, LIMIT=5, RETRY=.2)
+
+                def unreachable(method, path, body):
+                    if (root / "ready").exists():
+                        if name != "no answer":
+                            hanging.wait(60)
+                        raise NoAnswer
+
+                git.fault = unreachable
+                _, err = child.communicate(timeout=40)
+                ended = datetime.now(timezone.utc)
+                hanging.set()
+                git.fault = None
+                self.assertEqual(child.returncode, 3, err)
+                self.gone(root)
+                age = (ended - module["parse"](records.current("locks/job")[1]["beat"])).total_seconds()
+                self.assertGreaterEqual(age, 5)
+                self.assertLess(age, 25)  # 5 s and the grace, on a busy machine; the request would take 30
+                self.assertIn("no beat has landed for 5 s", err)
+
+    def test_run_ends_at_once_if_another_run_has_the_lock(self):
+        child, root, git, records = self.wrapped(self.STUBBORN, LIMIT=600, RETRY=300)
+        self.until((root / "ready").exists)
+
+        def take_over():
+            sha, old = records.current("locks/job")
+            try:
+                records.append("locks/job", sha, dict(old, run="B"))
+            except Conflict:  # a beat came first
+                return False
+            return True
+
+        self.until(take_over)
+        _, err = child.communicate(timeout=40)
+        self.assertEqual(child.returncode, 3, err)
+        self.assertNotIn("the command goes on", err)
+        self.gone(root)
+        self.assertEqual(records.current("locks/job")[1]["run"], "B")
+
+    def test_beat_and_release_try_again(self):
+        api, git = serve(self)
+        Lease(Records(git), "job", module["identity"]("job", "A")).take()
+        with tempfile.TemporaryDirectory() as root:
+            env = self.install(Path(root), api, shortened(PAUSE=.1, PATIENCE=30))
+            for action, state in (("beat", "held"), ("release", "released")):
+                left = 2
+
+                def fault(method, path, body):
+                    nonlocal left
+                    left -= 1
+                    if left >= 0:
+                        raise Refusal(502, "Bad Gateway")
+
+                git.fault = fault
+                done = subprocess.run([sys.executable, f"{root}/pipeline-lock", action, "job"], env=env, text=True,
+                                      capture_output=True, timeout=40)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stderr.count("Bad Gateway (HTTP 502); trying again"), 2, done.stderr)
+                self.assertEqual(Records(git).current("locks/job")[1]["state"], state)
+
+    def test_the_real_times(self):
+        value = {name: module[name] for name in ("INTERVAL", "LIMIT", "RETRY", "GRACE", "SLICE", "CONFIRM")}
+        self.assertEqual(value, dict(INTERVAL=300, LIMIT=1200, RETRY=60, GRACE=10, SLICE=1, CONFIRM=5))
+        # A take that has to give up on its read is over well before ci/pipeline-run ends the call.
+        self.assertLess(module["CONFIRM"] + module["CONFIRM_PATIENCE"] + module["SLICE"], 90)
+        self.assertLess(value["LIMIT"] + value["SLICE"] + value["GRACE"], module["STALE"].total_seconds())
+        # ci/pipeline-run ends a call after 120 s.
+        self.assertLess(module["PATIENCE"] + module["SLICE"], 120)
+
+    def test_verify_stage_cli(self):
+        api, git = serve(self)
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / "gh").write_text(GH)
+            (root / "gh").chmod(0o755)
+            # A private copy with a stub pipeline-token beside it, as a job extracts them.
+            (root / "pipeline-lock").write_text(shortened(PATIENCE=10, PAUSE=.1))
+            (root / "pipeline-token").write_text("""import os, sys
+from pathlib import Path
+Path(os.environ["STUB_LOG"]).write_text(" ".join(sys.argv[1:]) + "\\n" + sys.stdin.read())
+if os.environ.get("STUB_FAIL"):
+    sys.exit("pipeline-token: the App's permissions are wrong: issues: read, needs write")
+print("ghs_stubtoken")
+""")
+            env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+            env.update(PATH=f"{root}{os.pathsep}{os.environ['PATH']}", TEST_API=api, STUB_LOG=str(root / "log"),
+                       TEST_REGISTRY=registry("verify"), PIPELINE_RUN="A", PIPELINE_HOST="h", PIPELINE_VENDOR="claude")
+
+            def cli(*args, status=0, **extra):
+                done = subprocess.run([sys.executable, str(root / "pipeline-lock"), *args], env=dict(env, **extra),
+                                      text=True, capture_output=True, timeout=40)  # beyond PATIENCE
+                self.assertEqual(done.returncode, status, done.stderr)
+                return done
+
+            cli("take", "job")
+            self.assertEqual((root / "log").read_text(), "--verify --registry -\n" + registry("verify"))
+            writes = {token for method, token in git.tokens if method != "GET"}
+            self.assertEqual(writes, {"ghs_stubtoken"})
+            self.assertEqual({token for method, token in git.tokens if method == "GET"}, {""})
+            cli("record", "job", "--outcome", "done")
+            record = json.loads(cli("list").stdout)["runs/job/claude/h"]
+            self.assertEqual((record["identity"], record["identity_check"]), ("verify", "ok"))
+            # A GraphQL query is a read: it goes out with the ambient login, like every GET.
+            self.assertEqual({token for method, token in git.tokens if method in ("GET", "QUERY")}, {""})
+            self.assertEqual([token for method, token in git.tokens if method == "QUERY"], [""])
+
+            # The registry cannot be read before a beat's write: a failed beat, exit 3
+            # (lost lock), with nothing written; a take that cannot read it exits 1.
+            commits = len(git.commits)
+            for action in ("beat", "release"):
+                done = cli(action, "job", status=3, TEST_REGISTRY_FAIL="1")
+                self.assertIn("cannot read pipeline/registry.toml on dev", done.stderr)
+            done = cli("run", "job", "--", "touch", str(root / "ran"), status=3, TEST_REGISTRY_FAIL="1")
+            self.assertFalse((root / "ran").exists())
+            cli("take", "fresh", status=1, TEST_REGISTRY_FAIL="1")
+            self.assertEqual(len(git.commits), commits)
+
+            # A failed check stops the job before its write, and its record says why,
+            # written with the owner's login: in "verify" everything else is the owner's.
+            git.tokens.clear()
+            commits = len(git.commits)
+            done = cli("beat", "job", status=3, STUB_FAIL="1", PIPELINE_RUN="A")
+            self.assertIn("permissions are wrong", done.stderr)
+            done = cli("take", "other", status=1, STUB_FAIL="1", PIPELINE_RUN="B")
+            self.assertIn("IdentityError", done.stderr)
+            self.assertEqual(len(git.commits), commits)
+            cli("record", "job", "--outcome", "error", STUB_FAIL="1", PIPELINE_RUN="B")
+            record = json.loads(cli("list").stdout)["runs/job/claude/h"]
+            self.assertEqual(record["identity_check"],
+                             "error: pipeline-token: the App's permissions are wrong: issues: read, needs write")
+            self.assertEqual({token for method, token in git.tokens if method != "GET"}, {""})
+
+            # From app_since on nothing is written with the owner's login, not even the record.
+            commits = len(git.commits)
+            done = cli("record", "job", "--outcome", "error", STUB_FAIL="1", PIPELINE_RUN="C",
+                       TEST_REGISTRY=registry("app", "2026-01-01T00:00:00Z"), status=1)
+            self.assertEqual(len(git.commits), commits)
+            self.assertNotIn("ghs_", done.stdout + done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

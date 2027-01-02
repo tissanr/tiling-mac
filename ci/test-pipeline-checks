@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Tests for ci/pipeline-checks: the real command against a fake `gh`, whose branch
+update works on a real git repository."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CHECKS = HERE / "pipeline-checks"
+
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+p = Path(os.environ["FAKE_GITHUB"])
+s = json.loads(p.read_text())
+a = sys.argv[1:]
+s["calls"].append(a)
+p.write_text(json.dumps(s))
+remote = s["remote"]
+def git(*args):
+    return subprocess.run(["git", "-C", remote, "-c", "user.name=gh", "-c", "user.email=gh@example.invalid", *args],
+                          check=True, capture_output=True, text=True).stdout.strip()
+if s.get("fail"):
+    sys.exit("gh: Bad Gateway (HTTP 502)")
+endpoint = a[1]
+if "/check-runs" in endpoint:
+    looks = sum("/check-runs" in c[1] for c in s["calls"])
+    runs = s["checks"][min(looks, len(s["checks"])) - 1]
+    print(json.dumps([{"total_count": len(runs), "check_runs": runs}]))
+elif endpoint.endswith("/update-branch"):
+    expected = next(x for x in a if x.startswith("expected_head_sha=")).split("=")[1]
+    head = git("rev-parse", "feature")
+    if s.get("conflict"):
+        sys.exit("gh: merge conflict between base and head (HTTP 422)")
+    if expected != head:
+        sys.exit("gh: expected head sha didn't match current head ref. (HTTP 422)")
+    second = git("rev-parse", s.get("merges", "dev"))
+    tree = s.get("tree") or git("merge-tree", "--write-tree", head, second)
+    parents = ["-p", head, "-p", second] if not s.get("squash") else ["-p", head]
+    git("update-ref", "refs/heads/feature", git("commit-tree", tree, *parents, "-m", "Merge dev"))
+    print("{}")
+elif "/compare/" in endpoint:
+    base, head = endpoint.split("/compare/")[1].split("...")
+    print(json.dumps({"merge_base_commit": {"sha": git("merge-base", base, head)}}))
+elif endpoint.endswith("/git/ref/heads/dev"):
+    print(json.dumps({"object": {"sha": git("rev-parse", "dev")}}))
+elif "/pulls/" in endpoint:
+    print(json.dumps({"state": s.get("state", "open"), "base": {"ref": s.get("base", "dev")},
+                      "head": {"sha": git("rev-parse", "feature"), "repo": {"full_name": s.get("from", "owner/name")}}}))
+else:
+    sys.exit("unexpected: " + endpoint)
+'''
+
+
+def check(head, **changes):
+    return dict({"name": "ci", "status": "completed", "conclusion": "success", "head_sha": head,
+                 "app": {"slug": "github-actions"}, "html_url": "https://example.invalid/1"}, **changes)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "bin").mkdir()
+        (self.root / "bin/gh").write_text(FAKE_GH)
+        (self.root / "bin/gh").chmod(0o755)
+        self.remote, self.clone = self.root / "remote.git", self.root / "clone"
+        self.git("init", "-q", "--bare", "-b", "dev", str(self.remote), cwd=self.root)
+        self.git("init", "-q", "-b", "dev", str(self.clone), cwd=self.root)
+        self.git("remote", "add", "origin", str(self.remote))
+        self.commit("a", "1\n")
+        self.git("push", "-q", "origin", "dev")
+        self.git("checkout", "-q", "-b", "feature")
+        self.head = self.commit("b", "feature\n")
+        self.git("push", "-q", "origin", "feature")
+        self.state = {"remote": str(self.remote), "calls": []}
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], check=True,
+                              cwd=cwd or self.clone, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, name, text):
+        (self.clone / name).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", name)
+        return self.git("rev-parse", "HEAD")
+
+    def dev_moves(self):
+        self.git("checkout", "-q", "dev")
+        dev = self.commit("c", "dev\n")
+        self.git("push", "-q", "origin", "dev")
+        self.git("checkout", "-q", "feature")
+        return dev
+
+    def run_checks(self, *args, script=CHECKS, **state):
+        path = self.root / "github.json"
+        path.write_text(json.dumps(dict(self.state, **state)))
+        done = subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, cwd=self.clone,
+                              timeout=60, env=dict(os.environ, PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                                                   FAKE_GITHUB=str(path)))
+        self.calls = json.loads(path.read_text())["calls"]
+        return done
+
+    def remote_head(self):
+        return self.git("rev-parse", "feature", cwd=self.remote)
+
+
+class Wait(Base):
+    def wait(self, *checks, seconds="0", **state):
+        done = self.run_checks("wait", "--repo", "owner/name", "--sha", self.head, "--for", seconds, checks=list(checks), **state)
+        return done.returncode, json.loads(done.stdout)["state"] if done.stdout else None, done.stdout + done.stderr
+
+    def test_green_red_and_waiting(self):
+        for runs, status, state, said in (
+                ([check(self.head)], 0, "green", "[]"),
+                ([check(self.head, conclusion="failure")], 1, "red", "ended failure"),
+                ([check(self.head, conclusion="skipped")], 1, "red", "ended skipped"),
+                ([check(self.head, conclusion="cancelled")], 1, "red", "ended cancelled"),
+                ([check(self.head, status="in_progress", conclusion=None)], 3, "waiting", "in_progress"),
+                ([], 3, "waiting", "conflicts with dev starts no run"),
+                ([check("f" * 40)], 3, "waiting", "missing")):
+            with self.subTest(said=said):
+                got, name, text = self.wait(runs)
+                self.assertEqual((got, name), (status, state), text)
+                self.assertIn(said, text)
+
+    def test_it_looks_again_until_the_checks_end(self):
+        running = [check(self.head, status="queued", conclusion=None)]
+        self.assertEqual(self.wait([], running, [check(self.head)], seconds="2")[0], 3)  # the next look is over the limit
+        script = self.root / "fast"
+        script.mkdir()
+        (script / "pipeline-checks").write_text(CHECKS.read_text().replace("POLL = 20", "POLL = 0.05"))
+        shutil.copy(HERE / "merge-reviewed", script)
+        done = self.run_checks("wait", "--repo", "owner/name", "--sha", self.head, "--for", "30",
+                               script=script / "pipeline-checks", checks=[[], running, [check(self.head)]])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_errors_are_never_green(self):
+        self.assertEqual(self.wait([check(self.head)], fail=True)[:2], (2, None))
+        for alone, renamed in ((self.root / "pipeline-checks", self.root / "checks.x"),):
+            for copy in (alone, renamed):
+                shutil.copy(CHECKS, copy)
+                done = self.run_checks("wait", "--repo", "owner/name", "--sha", self.head, script=copy, checks=[[]])
+                self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+        self.assertEqual(self.run_checks("wait", "--repo", "owner/name", "--sha", "abc", checks=[[]]).returncode, 2)
+
+
+class Update(Base):
+    def update(self, head=None, **state):
+        return self.run_checks("update", "--repo", "owner/name", "--head", head or self.head, "--for", "5", "7", **state)
+
+    def test_a_branch_that_contains_dev_is_left_alone(self):
+        done = self.update()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"head": self.head, "base": self.git("rev-parse", "dev"), "updated": False})
+        self.assertFalse(any("PUT" in c for c in self.calls))
+
+    def test_dev_is_merged_in_and_nothing_else(self):
+        dev = self.dev_moves()
+        done = self.update()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        new = self.remote_head()
+        self.assertEqual(json.loads(done.stdout), {"head": new, "base": dev, "updated": True})
+        self.assertNotEqual(new, self.head)
+        self.assertEqual(self.git("rev-list", "--parents", "-n", "1", new).split()[1:], [self.head, dev])
+
+    def test_a_merge_with_other_content_is_refused(self):
+        self.dev_moves()
+        done = self.update(tree=self.git("rev-parse", "feature^{tree}"))  # leaves out what dev brought in
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+        self.assertIn("review it in full", done.stderr)
+
+    def test_a_merge_of_something_else_than_dev_is_refused(self):
+        self.dev_moves()
+        self.git("checkout", "-q", "-b", "other", "dev")
+        self.commit("d", "never reviewed\n")
+        self.git("push", "-q", "origin", "other")
+        done = self.update(merges="other")
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+        self.assertIn("not on dev", done.stderr)
+
+    def test_a_commit_that_is_no_merge_is_refused(self):
+        self.dev_moves()
+        done = self.update(squash=True)
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+        self.assertIn("is not a merge into the head", done.stderr)
+
+    def test_refusals_change_nothing(self):
+        self.dev_moves()
+        for status, said, change in ((5, "conflicts with the branch", {"conflict": True}), (1, "head has moved", {"head": "f" * 40}),
+                                     (1, "branch of this repository", {"from": "fork/name"}), (1, "target dev", {"base": "main"}),
+                                     (1, "must be open", {"state": "closed"}), (2, "HTTP 502", {"fail": True})):
+            with self.subTest(said=said):
+                done = self.update(**change)
+                self.assertEqual((done.returncode, done.stdout), (status, ""), done.stderr)
+                self.assertIn(said, done.stderr)
+                self.assertEqual(self.remote_head(), self.head)
+
+
+if __name__ == "__main__":
+    unittest.main()

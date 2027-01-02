@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 2,
+  "reference": { "repository": "tissanr/mycelisp-lang", "commit": "9b92207ff42b85b4b392b60a74a888986c2d1627" },
+  "kit": { "repository": "tissanr/pipeline-kit", "project": "tiling-mac" },
+  "owner": "tissanr",
+  "integrationBranch": "dev",
+  "releaseBranch": "main",
+  "ciCommand": "ci/run"
+}

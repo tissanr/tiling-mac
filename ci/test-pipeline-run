@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Tests for ci/pipeline-run: unit tests of its helpers, and e2e tests that run
+the real command against a git origin, a fake `gh`, a fake token command, the
+fake refs API of ci/test-pipeline-lock and stub notification commands, all in a
+temporary HOME."""
+
+import json
+import os
+import plistlib
+import re
+import runpy
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+pipeline_run = runpy.run_path(str(HERE / "pipeline-run"))
+lease_tests = runpy.run_path(str(HERE / "test-pipeline-lock"))
+janitor_tests = runpy.run_path(str(HERE / "test-janitor"))
+
+TOKEN = "ghs_FakeAppToken0123456789"
+# The fake `gh` of the janitor's e2e tests, which first notes who writes.
+GH = janitor_tests["FAKE_GH"].replace("\n", """
+import os as _os, sys as _sys, time as _time
+if _os.environ.get("TEST_HANG_WRITE") and _sys.argv[2:3] in (["edit"], ["comment"], ["create"], ["pin"]):
+    open(_os.environ["FAKE_GH_DATA"] + "/hanging", "w").close()
+    _time.sleep(60)
+if _sys.argv[1:3] and _sys.argv[1] in ("issue", "pr", "label") and _sys.argv[2] in ("edit", "comment", "create", "pin"):
+    with open(_os.environ["FAKE_GH_DATA"] + "/writers", "a") as _log:
+        _log.write(_os.environ.get("GH_TOKEN", "") + "\\n")
+""", 1)
+FAKE_TOKEN = f'''#!/usr/bin/env python3
+import os, sys
+if "--stage" in sys.argv:
+    print(os.environ["TEST_STAGE"])
+elif os.environ.get("TEST_TOKEN_FAIL"):
+    sys.exit("pipeline-token: GitHub answered POST /app/installations/7/access_tokens with HTTP 401")
+else:
+    sys.stdout.write("{TOKEN}")
+'''
+# A `git` whose fetch hangs, with a child of its own that ignores SIGTERM, and
+# which takes a moment to end, so that a second signal arrives during the cleanup.
+HANGING_GIT = f"""#!{sys.executable}
+import os, signal, subprocess, sys, time
+if sys.argv[1:2] != ["fetch"]:
+    os.execv({shutil.which("git")!r}, ["git", *sys.argv[1:]])
+data = os.environ["FAKE_GH_DATA"]
+def ending(*_):
+    open(data + "/ending", "w").close()
+    time.sleep(1)
+    sys.exit(1)
+signal.signal(signal.SIGTERM, ending)
+child = subprocess.Popen(["sh", "-c", "trap '' TERM; echo >\\"$FAKE_GH_DATA/trapped\\"; exec sleep 60"])
+while not os.path.exists(data + "/trapped"):
+    time.sleep(0.05)
+with open(data + "/pids", "w") as out:
+    out.write(f"{{os.getpid()}} {{child.pid}}")
+os.rename(data + "/pids", data + "/hanging")
+time.sleep(60)
+"""
+NOTIFY = """#!/bin/sh
+[ -z "$TEST_NOTIFY_FAIL" ] || exit 1
+printf '%s\\n' "${MSG:-$2}" >>"$FAKE_GH_DATA/notified"
+"""
+
+
+def registry(stage):
+    """The repository's registry, at this identity stage."""
+    text = (ROOT / "pipeline" / "registry.toml").read_text()
+    if stage == "owner":
+        return text
+    text = text.replace('identity = "owner"', 'identity = "app"\napp_since = "2026-01-01T00:00:00Z"')
+    return text.replace("id = 0\n", "id = 7\n").replace("installation = 0", "installation = 7")
+
+
+class Helpers(unittest.TestCase):
+    def test_errors_are_compared_without_what_changes_between_runs(self):
+        normalize = pipeline_run["normalize"]
+        one = "fetch: /tmp/x1/a at 2026-12-25T10:00:00Z run 01234567-89ab-cdef-0123-456789abcdef"
+        two = "fetch: /var/folders/zz/y at 2026-12-26T11:30:00+01:00 run " + "f" * 32
+        self.assertEqual(normalize(one), normalize(two))
+        self.assertEqual(normalize("/private/x/tiling-mac-janitor.ab_1/janitor: boom"), "<tmp>: boom")
+        self.assertNotEqual(normalize("HTTP 401"), normalize("HTTP 500"))
+
+
+class PipelineRun(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home, self.bin = self.root / "home", self.root / "bin"
+        self.seed, self.checkout = self.root / "seed", self.root / "checkout"
+        for directory in (self.home, self.bin, self.seed):
+            directory.mkdir()
+        for name, text in (("gh", GH), ("osascript", NOTIFY), ("notify-send", NOTIFY)):
+            (self.bin / name).write_text(text)
+            (self.bin / name).chmod(0o755)
+        api, self.git = lease_tests["serve"](self)
+        base = {k: v for k, v in os.environ.items()
+                if not k.startswith(("PIPELINE_", "GH_", "GIT_", "PIPELINE_", "XDG_", "TEST_", "CODEX_"))}
+        self.env = dict(base, HOME=str(self.home), PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                        TEST_API=api, FAKE_GH_DATA=str(self.root))
+        (self.seed / "ci").mkdir()
+        lease_tests["private_copy"](self.seed / "ci", "janitor", "pipeline-env", "pipeline-install",
+                                    "pipeline-run", "pipeline-followups", "merge-reviewed")
+        (self.seed / "ci" / "pipeline-token").write_text(FAKE_TOKEN)
+        shutil.copytree(ROOT / "pipeline", self.seed / "pipeline")
+        self.in_git(self.seed, "init", "-q", "-b", "dev")
+        self.stage("app")
+        self.in_git(self.root, "clone", "-q", str(self.seed), str(self.checkout))
+        self.issues(("plan:phase", "phase:running"), ("plan:implementation", "agent:standard", "status:ready"))
+
+    def in_git(self, directory, *args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=directory, env=self.env,
+                       check=True, capture_output=True, timeout=60)
+
+    def publish(self, path, text):
+        """A new revision of the origin's dev branch."""
+        (self.seed / path).write_text(text)
+        self.in_git(self.seed, "add", ".")
+        self.in_git(self.seed, "commit", "-qm", path)
+
+    def stage(self, stage):
+        """The registry at this stage, on dev and as the fake API serves it."""
+        self.env.update(TEST_REGISTRY=registry(stage), TEST_STAGE="app" if stage == "app" else "owner")
+        (self.seed / "pipeline" / "registry.toml").write_text(registry(stage))
+        self.in_git(self.seed, "add", ".")
+        self.in_git(self.seed, "commit", "-qm", "registry", "--allow-empty")
+
+    def issues(self, *label_sets):
+        issues = [janitor_tests["issue"](n, *names) for n, names in enumerate(label_sets, 1)]
+        for name, value in (("issues", issues), ("prs", []), ("branches", ["main", "dev"])):
+            (self.root / f"{name}.json").write_text(json.dumps(value))
+
+    def run_job(self, *args, command=None, status=0, **env):
+        command = command or [sys.executable, str(HERE / "pipeline-run"), "janitor", "--checkout",
+                              str(self.checkout), "--host", "mac"]
+        done = subprocess.run([*command, *args], env=dict(self.env, **env), cwd=self.root, capture_output=True,
+                              text=True, timeout=120)
+        self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+        return done.stdout
+
+    def wait_for(self, condition, what):
+        deadline = time.monotonic() + 60
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, what)
+            time.sleep(0.05)
+
+    def interrupted(self, number, again=None, **env):
+        """Signal a run once a command of it hangs; its output."""
+        for marker in ("hanging", "ending", "trapped"):
+            (self.root / marker).unlink(missing_ok=True)
+        private = self.root / "tmp"
+        private.mkdir(exist_ok=True)
+        with subprocess.Popen([sys.executable, str(HERE / "pipeline-run"), "janitor", "--checkout",
+                               str(self.checkout), "--host", "mac"], env=dict(self.env, TMPDIR=str(private), **env),
+                              cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as run:
+            try:
+                self.wait_for((self.root / "hanging").exists, "nothing hangs")
+                self.assertEqual(len(list(private.glob("tiling-mac-janitor.*"))), 1)
+                run.send_signal(number)
+                if again:
+                    self.wait_for((self.root / "ending").exists, "the command was not asked to end")
+                    run.send_signal(again)
+                out = run.communicate(timeout=60)[0]
+            finally:
+                run.kill()
+        self.assertEqual(run.returncode, 128 + number, out)
+        self.assertEqual(list(private.glob("tiling-mac-janitor.*")), [], out)
+        return out
+
+    def gone(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    def lines(self, name):
+        path = self.root / name
+        return path.read_text().splitlines() if path.exists() else []
+
+    def ref(self, path):
+        return lease_tests["Records"](self.git).current(path)[1]
+
+    def outcome(self):
+        return self.ref("runs/janitor/script/Mac")["outcome"]
+
+    def writes(self):
+        calls = [json.loads(line)["args"] for line in self.lines("calls")]
+        return [c for c in calls if c[:1] != ["api"] and c[1] in ("edit", "comment", "create", "pin")]
+
+    def test_pipeline_run_janitor(self):
+        """The command the installed timer runs: it takes and releases the lock, writes
+        as the App and records `done`; paused, it records `off` and changes nothing."""
+        installed = subprocess.run(
+            [sys.executable, str(HERE / "pipeline-install"), "--host", "mac", "--root", str(self.home),
+             "--source", str(self.seed), "--checkout", str(self.checkout)],
+            env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(installed.returncode, 1, installed.stderr)  # loading it is the owner's
+        agent = plistlib.loads((self.home / "Library/LaunchAgents/io.tiling-mac.janitor.plist").read_bytes())
+        command = agent["ProgramArguments"]
+
+        out = self.run_job(command=command)
+        self.assertIn("# Janitor report (applied)", out)
+        # It extracted the follow-ups command and what that loads, so the check ran.
+        self.assertNotIn("follow-ups check", out)
+        self.assertTrue(self.lines("followups-calls"))
+        for lock in ("janitor", "workspace"):
+            self.assertEqual(self.ref(f"locks/{lock}")["state"], "released", lock)
+        self.assertEqual((self.ref("locks/janitor")["job"], self.ref("locks/janitor")["host"]), ("janitor", "Mac"))
+        record = self.ref("runs/janitor/script/Mac")
+        self.assertEqual((record["outcome"], record["identity"], record["identity_check"], record["model"]),
+                         ("done", "app", "ok", "script"))
+        self.assertIn("Fixed (0)", record["summary"])
+        # The status issue is written, and every write is the App's.
+        self.assertTrue(self.writes())
+        self.assertEqual(set(self.lines("writers")), {TOKEN})
+        self.assertEqual({token for method, token in self.git.tokens if method != "GET"}, {TOKEN})
+        self.assertEqual(self.lines("notified"), [])
+
+        self.issues(("plan:phase", "phase:running"), ("plan:implementation", "agent:standard"),
+                    ("pipeline:status", "pipeline:paused"))
+        before = self.writes(), self.ref("locks/janitor"), self.ref("locks/workspace")
+        self.assertIn("pipeline paused", self.run_job(command=command))
+        self.assertEqual(self.outcome(), "off")
+        self.assertEqual((self.writes(), self.ref("locks/janitor"), self.ref("locks/workspace")), before)
+
+    def test_a_signal_during_the_fetch_ends_the_run_cleanly(self):
+        """Also a second one during the cleanup; nothing of the fetch is left running."""
+        (self.bin / "git").write_text(HANGING_GIT)
+        (self.bin / "git").chmod(0o755)
+        for number, again in ((signal.SIGTERM, signal.SIGTERM), (signal.SIGINT, signal.SIGHUP),
+                              (signal.SIGHUP, signal.SIGINT)):
+            with self.subTest(signal=number.name):
+                out = self.interrupted(number, again)
+                self.assertEqual(self.ref("locks/workspace")["state"], "released", out)
+                record = self.ref("runs/janitor/script/Mac")
+                self.assertEqual(record["outcome"], "error", out)
+                self.assertIn(f"terminated by {number.name}", record["summary"])
+                for pid in map(int, (self.root / "hanging").read_text().split()):
+                    self.wait_for(lambda: self.gone(pid), f"process {pid} left behind")
+
+    def test_a_signal_during_the_janitor_releases_its_lease(self):
+        out = self.interrupted(signal.SIGTERM, TEST_HANG_WRITE="1")
+        self.assertEqual(self.ref("locks/janitor")["state"], "released", out)
+        self.assertEqual(self.outcome(), "error", out)
+
+    def test_off_switch_of_the_host(self):
+        off = self.home / ".config" / "tiling-mac-pipeline" / "off"
+        off.parent.mkdir(parents=True)
+        off.touch()
+        self.run_job()
+        self.assertEqual(self.outcome(), "off")
+        self.assertEqual(self.writes(), [])
+        self.assertIsNone(self.ref("locks/workspace"))
+        self.assertEqual(self.lines("calls"), [])
+
+    def test_the_notification_ends_once_the_app_mentions_the_owner(self):
+        self.issues(("plan:phase", "phase:running"), ("question",))
+        self.stage("owner")
+        out = self.run_job()
+        note = re.search(r"^Notify: (.+)$", out, re.M)[1]
+        self.assertEqual(self.lines("notified"), [note])
+        self.assertEqual(set(self.lines("writers")), {""})  # the owner's own login
+        self.stage("app")
+        out = self.run_job()
+        self.assertIn("Push: no", out)
+        self.assertEqual(self.lines("notified"), [note])
+
+    def test_a_failure_is_announced_once_and_an_undelivered_one_again(self):
+        self.run_job(status=1, TEST_TOKEN_FAIL="1", TEST_NOTIFY_FAIL="1")
+        self.assertEqual(self.lines("notified"), [])
+        self.run_job(status=1, TEST_TOKEN_FAIL="1")
+        self.assertEqual(len(self.lines("notified")), 1)
+        self.assertRegex(self.lines("notified")[0], "janitor failed: no identity to write with: .*HTTP 401")
+        self.run_job(status=1, TEST_TOKEN_FAIL="1")
+        self.assertEqual(len(self.lines("notified")), 1)
+        self.assertEqual(self.writes(), [])  # never with the owner's login instead
+        self.run_job()
+        self.run_job(status=1, TEST_TOKEN_FAIL="1")
+        self.assertEqual(len(self.lines("notified")), 2)
+
+    def test_it_runs_the_janitor_of_the_fetched_dev(self):
+        """A stub janitor published after the clone, one per exit status."""
+        for code, status, outcome in ((4, 0, "busy"), (3, 3, "lost lock"), (1, 1, "error"), (0, 0, "done")):
+            with self.subTest(code=code):
+                self.publish("ci/janitor", f'print("stub janitor"); raise SystemExit({code})\n')
+                self.assertIn("stub janitor", self.run_job(status=status))
+                self.assertEqual(self.outcome(), outcome)
+
+    def test_a_busy_workspace_skips_the_slot(self):
+        held = {"state": "held", "job": "builder", "run": "other", "beat": "2999-01-01T00:00:00Z"}
+        lease_tests["Records"](self.git).append("locks/workspace", None, held)
+        self.assertIn("workspace busy", self.run_job("--workspace-wait", "0"))
+        self.assertEqual(self.outcome(), "busy")
+        self.assertEqual(self.ref("locks/workspace")["run"], "other")
+        self.assertEqual(self.writes(), [])
+
+    def test_a_failed_off_switch_lookup_or_fetch_stops_the_run(self):
+        (self.root / "issues.json").write_text("not json")
+        self.run_job(status=1)
+        self.assertEqual(self.outcome(), "error")
+        shutil.rmtree(self.seed)
+        self.issues()
+        self.assertIn("FAILED: fetch", self.run_job(status=128))
+        self.assertEqual(self.ref("locks/workspace")["state"], "released")
+
+
+if __name__ == "__main__":
+    unittest.main()

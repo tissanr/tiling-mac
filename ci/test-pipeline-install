@@ -1,0 +1,943 @@
+#!/usr/bin/env python3
+"""Tests for the registry's schedule, ci/pipeline-install and the job files:
+unit tests, and test_pipeline_install, which runs the real command against the
+repository's registry."""
+
+import hashlib
+import json
+import os
+import plistlib
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+INSTALL = HERE / "pipeline-install"
+locks = runpy.run_path(str(HERE / "pipeline-lock"))
+installer = runpy.run_path(str(INSTALL))
+RegistryError, InstallError = locks["RegistryError"], installer["InstallError"]
+# This project's registry, and one with every job, vendor and host, so that the tests of
+# the installer cover them all, whichever this project runs.
+OURS = (ROOT / "pipeline" / "registry.toml").read_text()
+REGISTRY = (HERE / "fixtures" / "registry-full.toml").read_text()
+
+ZONES = '[hosts.mac]\ntimezone = "UTC"\n[hosts.linux]\ntimezone = "UTC"\n'
+MODELS = '[models.claude]\nfrontier = "opus"\n[models.gpt]\nfrontier = "g"\nreasoning = "high"\n' + ZONES
+RUN = '[[run]]\njob = "{job}"\nvendor = "{vendor}"\nhost = "{host}"\ncron = "{cron}"\nenabled = {enabled}\n{extra}'
+
+
+def run_entry(job="builder", vendor="claude", host="mac", cron="0 * * * *", enabled="true", extra=""):
+    return RUN.format(job=job, vendor=vendor, host=host, cron=cron, enabled=enabled, extra=extra)
+
+
+def unpaused(registry):
+    """The registry without its pauses, which are the owner's to add and remove: a
+    test of a running job must hold with and without them."""
+    return re.sub(r"(?m)^paused\b.*\n", "", registry)
+
+
+PAUSE = 'paused = { since = "2026-12-25T22:12:00Z", until = "2026-12-28T00:00:00Z", reason = "weekly limit" }\n'
+
+
+def paused(registry, *jobs, host="mac"):
+    """The registry with these (job, vendor) runs of a host paused."""
+    head, *runs = registry.split("[[run]]\n")
+    for number, run in enumerate(runs):
+        entry = tomllib.loads(run.split("\n[")[0])
+        if entry["host"] == host and (entry["job"], entry["vendor"]) in jobs:
+            runs[number] = PAUSE + run
+    return "[[run]]\n".join([head, *runs])
+
+
+def all_enabled(registry, host="mac"):
+    """The registry with every run of this host enabled and none paused, so that the
+    tests of the installer cover every job, whichever the owner has switched off."""
+    head, *runs = unpaused(registry).split("[[run]]\n")
+    return "[[run]]\n".join([head, *(r.replace("enabled = false", "enabled = true") if f'host = "{host}"\n' in r else r
+                                     for r in runs)])
+
+
+def at(hour, minute=0, day=23):
+    return datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc)
+
+
+class Registry(unittest.TestCase):
+    def test_the_repositorys_registry(self):
+        schedule = locks["parse_schedule"](OURS)
+        self.assertEqual(locks["parse_registry"](OURS)["identity"], "owner")
+        self.assertEqual({(r["job"], r["vendor"], r["cron"], r["enabled"]) for r in schedule["runs"]},
+                         {("builder", "claude", "32 * * * *", True), ("builder", "gpt", "12 * * * *", False),
+                          ("reviewer", "claude", "47 * * * *", False), ("reviewer", "gpt", "47 * * * *", True),
+                          ("janitor", "script", "49 * * * *", True), ("direction", "gpt", "0 9 * * *", True),
+                          ("retro", "claude", "15 9 * * *", True)})
+        self.assertEqual({(r["host"], r["timezone"]) for r in schedule["runs"]}, {("mac", "Europe/Berlin")})
+        # Claude builds, so GPT reviews; a GPT builder needs the Claude reviewer.
+        on = {(r["job"], r["vendor"]) for r in schedule["runs"] if r["enabled"]}
+        for name, reviewer in locks["REVIEWER_OF"].items():
+            if ("builder", name.lower()) in on:
+                self.assertIn(("reviewer", reviewer), on)
+
+    def test_the_marker_names_this_installation(self):
+        marker = json.loads((ROOT / ".pipeline/config.json").read_text())
+        self.assertEqual((marker["owner"], marker["integrationBranch"], marker["releaseBranch"], marker["ciCommand"]),
+                         (locks["parse_registry"](OURS)["owner"], "dev", "main", "ci/run"))
+        self.assertTrue(os.access(ROOT / marker["ciCommand"], os.X_OK))
+
+    def test_a_registry_without_runs(self):
+        self.assertEqual(locks["parse_schedule"]('owner = "o"\n'), {"models": {}, "runs": []})
+
+    def test_invalid_registries(self):
+        cases = {
+            "unknown job": run_entry(job="deploy"),
+            "unknown vendor": run_entry(vendor="gemini"),
+            "unknown vendor table": '[models.gemini]\nfrontier = "x"\n',
+            "unknown class": '[models.claude]\nfrontier = "opus"\nhuge = "x"\n',
+            "reasoning is gpt's": '[models.claude]\nfrontier = "opus"\nreasoning = "high"\n',
+            "empty model": '[models.claude]\nfrontier = ""\n',
+            "models not a table": 'models = 1\n',
+            "vendor not a table": '[models]\nclaude = 1\n',
+            "run not a table": 'run = [1]\n',
+            "not toml": "=",
+            "unknown host": run_entry(host="windows"),
+            "bad cron": run_entry(cron="hourly"),
+            "cron minute": run_entry(cron="60 * * * *"),
+            "cron weekday": run_entry(cron="0 * * * 1"),
+            "cron step": run_entry(cron="*/0 * * * *"),
+            "cron step 00": run_entry(cron="*/00 * * * *"),
+            "cron backwards": run_entry(cron="9-1 * * * *"),
+            "cron word": run_entry(cron="a * * * *"),
+            "enabled": run_entry(enabled='"yes"'),
+            "janitor vendor": run_entry(job="janitor"),
+            "script builder": run_entry(vendor="script"),
+            "gpt without name": run_entry(vendor="gpt"),
+            "claude with name": run_entry(extra='name = "x"\n'),
+            "unknown key": run_entry(extra="retries = 3\n"),
+            "twice": run_entry() + run_entry(),
+            "no model": run_entry(),
+        }
+        for what, text in cases.items():
+            with self.subTest(what):
+                with self.assertRaises(RegistryError):
+                    locks["parse_schedule"](text if what in ("models not a table", "vendor not a table", "no model", "not toml", "run not a table")
+                                            or text.startswith("[models") else MODELS + text)
+
+    def test_a_paused_run(self):
+        for since, until in (('"2026-12-25T22:12:00Z"', '"2026-12-28T00:00:00+00:00"'),
+                             ("2026-12-25T22:12:00Z", "2026-12-28T00:00:00Z")):  # or TOML's own times
+            with self.subTest(since=since):
+                entry = run_entry(extra=f'paused = {{ since = {since}, until = {until}, reason = "limit used up" }}\n')
+                run, = locks["parse_schedule"](MODELS + entry)["runs"]
+                self.assertEqual((run["enabled"], run["paused"]),
+                                 (True, {"since": at(22, 12, day=25), "until": at(0, day=28),
+                                         "reason": "limit used up"}))
+
+    def test_invalid_pauses(self):
+        good = {"since": '"2026-12-25T22:12:00Z"', "until": '"2026-12-28T00:00:00Z"', "reason": '"limit used up"'}
+
+        def pause(**changes):
+            keys = {key: value for key, value in {**good, **changes}.items() if value is not None}
+            return "paused = { " + ", ".join(f"{key} = {value}" for key, value in keys.items()) + " }\n"
+
+        locks["parse_schedule"](MODELS + run_entry(extra=pause()))  # so every refusal below is its change's
+        cases = {
+            **{f"no {key}": run_entry(extra=pause(**{key: None})) for key in good},
+            "unknown key": run_entry(extra=pause(by='"me"')),
+            "not a table": run_entry(extra="paused = true\n"),
+            "since without zone": run_entry(extra=pause(since='"2026-12-25T22:12:00"')),
+            "until without zone": run_entry(extra=pause(until="2026-12-28T00:00:00")),
+            "a date": run_entry(extra=pause(until="2026-12-28")),
+            "not UTC": run_entry(extra=pause(since='"2026-12-25T23:12:00+01:00"')),
+            "not a time": run_entry(extra=pause(until='"soon"')),
+            "until is since": run_entry(extra=pause(until=good["since"])),
+            "until before since": run_entry(extra=pause(until='"2026-12-25T00:00:00Z"')),
+            "reason of two lines": run_entry(extra=pause(reason='"limit\\nused up"')),
+            "reason ends a line": run_entry(extra=pause(reason='"limit\\n"')),
+            "empty reason": run_entry(extra=pause(reason='" "')),
+            "reason not text": run_entry(extra=pause(reason="1")),
+            "not enabled": run_entry(enabled="false", extra=pause()),
+            "the janitor": run_entry(job="janitor", vendor="script", extra=pause()),
+        }
+        for what, entry in cases.items():
+            with self.subTest(what):
+                with self.assertRaisesRegex(RegistryError, "paused"):
+                    locks["parse_schedule"](MODELS + entry)
+
+    def test_the_owners_pauses_do_not_change_what_the_tests_pin(self):
+        jobs = [(r["job"], r["vendor"]) for r in locks["parse_schedule"](REGISTRY)["runs"]
+                if r["host"] == "mac" and r["enabled"] and r["job"] != "janitor"]
+        owners = paused(unpaused(REGISTRY), *jobs)
+        self.assertEqual(sum("paused" in r for r in locks["parse_schedule"](owners)["runs"]), len(jobs))
+        self.assertEqual(unpaused(owners), unpaused(REGISTRY))
+        self.assertEqual(all_enabled(owners), all_enabled(REGISTRY))
+
+    def test_hosts_name_their_zone(self):
+        models = MODELS.removesuffix(ZONES)
+        berlin = '[hosts.mac]\ntimezone = "Europe/Berlin"\n'
+        run, = locks["parse_schedule"](models + berlin + run_entry())["runs"]
+        self.assertEqual(run["timezone"], "Europe/Berlin")
+        # A host without an enabled run needs none.
+        run, = locks["parse_schedule"](models + run_entry(enabled="false"))["runs"]
+        self.assertIsNone(run.get("timezone"))
+        linux = run_entry(host="linux", enabled="false")
+        self.assertEqual(len(locks["parse_schedule"](models + berlin + run_entry() + linux)["runs"]), 2)
+
+    def test_invalid_zones(self):
+        models = MODELS.removesuffix(ZONES)
+
+        def mac(timezone):
+            return f"[hosts.mac]\ntimezone = {timezone}\n" + run_entry()
+
+        cases = {
+            "no hosts table": (run_entry(), "needs hosts.mac.timezone"),
+            "another host's zone": ('[hosts.linux]\ntimezone = "UTC"\n' + run_entry(), "needs hosts.mac.timezone"),
+            "unknown zone": (mac('"Europe/Atlantis"'), "unknown timezone"),
+            "wrong case": (mac('"europe/berlin"'), "unknown timezone"),
+            "a region": (mac('"Europe"'), "unknown timezone"),
+            "a path": (mac('"/etc/localtime"'), "unknown timezone"),
+            "empty": (mac('""'), "unknown timezone"),
+            "not text": (mac("1"), "unknown timezone"),
+            "unknown zone without a run": ('[hosts.linux]\ntimezone = "Mars/Olympus"\n', "unknown timezone"),
+            "unknown host": ('[hosts.windows]\ntimezone = "UTC"\n', "unknown host"),
+            "no timezone": ("[hosts.mac]\n", "hosts.mac must be a table with timezone"),
+            "unknown key": ('[hosts.mac]\ntimezone = "UTC"\noffset = 1\n', "hosts.mac must be a table with timezone"),
+            "host not a table": ("[hosts]\nmac = 1\n", "hosts.mac must be a table with timezone"),
+            "hosts not a table": ("hosts = 1\n", "hosts must be a table"),
+        }
+        for what, (text, message) in cases.items():
+            with self.subTest(what):
+                with self.assertRaisesRegex(RegistryError, message):
+                    locks["parse_schedule"](text + models if what == "hosts not a table" else models + text)
+
+    def test_cron_fields(self):
+        parse = locks["parse_cron"]
+        self.assertEqual(parse("0,30 * * * *"), ([0, 30], list(range(24))))
+        self.assertEqual(parse("*/20 7-9 * * *"), ([0, 20, 40], [7, 8, 9]))
+        self.assertEqual(parse("5 8 * * *"), ([5], [8]))
+
+
+class Missed(unittest.TestCase):
+    def test_slots(self):
+        self.assertEqual(locks["slots"]("55 * * * *", at(12, 54), "UTC"), [at(11, 55), at(10, 55)])
+        self.assertEqual(locks["slots"]("30 7 * * *", at(7, 30), "UTC"), [at(7, 30), at(7, 30, day=22)])
+
+    def test_one_interval_past_the_schedule(self):
+        def missed(cron, instant, ended):
+            return locks["missed"](cron, instant, ended, "UTC")
+        self.assertFalse(missed("0 * * * *", at(11, 59), at(10, 1)))
+        self.assertTrue(missed("0 * * * *", at(12, 1), at(10, 1)))
+        self.assertTrue(missed("0 * * * *", at(12, 1), None))
+        self.assertFalse(missed("30 7 * * *", at(7, 0), at(7, 31, day=22)))
+        self.assertFalse(missed("30 7 * * *", at(7, 31), at(7, 31, day=22)))
+        self.assertTrue(missed("30 7 * * *", at(7, 31, day=24), at(7, 31, day=22)))
+
+    def test_slots_are_local_time(self):
+        def berlin(cron, instant, count=2):
+            return locks["slots"](cron, instant, "Europe/Berlin", count)
+
+        daily = "30 7 * * *"
+        self.assertEqual(berlin(daily, at(12, day=17), 1), [at(6, 30, day=17)])  # CET
+        july = datetime(2026, 7, 17, 12, tzinfo=timezone.utc)
+        self.assertEqual(berlin(daily, july, 1), [datetime(2026, 7, 17, 5, 30, tzinfo=timezone.utc)])  # CEST
+
+        def utc(month, day, hour, minute=0, year=2027):
+            return datetime(year, month, day, hour, minute, tzinfo=timezone.utc)
+
+        # The day of each clock change and the slot before it, across the change.
+        self.assertEqual(berlin(daily, utc(3, 28, 12)), [utc(3, 28, 5, 30), utc(3, 27, 6, 30)])
+        self.assertEqual(berlin(daily, utc(3, 29, 12)), [utc(3, 29, 5, 30), utc(3, 28, 5, 30)])
+        self.assertEqual(berlin(daily, utc(10, 31, 12)), [utc(10, 31, 6, 30), utc(10, 30, 5, 30)])
+        self.assertEqual(berlin(daily, utc(11, 1, 12)), [utc(11, 1, 6, 30), utc(10, 31, 6, 30)])
+        # 02:30 on 28 March is skipped: no slot that day.
+        self.assertEqual(berlin("30 2 * * *", utc(3, 28, 12)), [utc(3, 27, 1, 30), utc(3, 26, 1, 30)])
+        self.assertEqual(berlin("0,30 * * * *", utc(3, 28, 1), 3), [utc(3, 28, 1), utc(3, 28, 0, 30), utc(3, 28, 0)])
+        # 02:30 on 31 October occurs twice: one slot, the first time.
+        self.assertEqual(berlin("30 2 * * *", utc(10, 31, 12)), [utc(10, 31, 0, 30), utc(10, 30, 0, 30)])
+        self.assertEqual(berlin("0,30 * * * *", utc(10, 31, 2), 3),
+                         [utc(10, 31, 2), utc(10, 31, 0, 30), utc(10, 31, 0)])
+        # Just after local midnight the date is already the next one.
+        self.assertEqual(berlin("0 0 * * *", at(23, 5)), [at(23), at(23, day=22)])
+        self.assertEqual(berlin("50 23 * * *", at(23, 5), 1), [at(22, 50)])
+        # A zone west of UTC, where the local date is still the previous one.
+        self.assertEqual(locks["slots"]("0 23 * * *", at(3), "America/New_York", 1), [at(4, day=22)])
+
+    def test_a_local_slot_counts_the_run_that_followed_it(self):
+        def missed(instant, ended):
+            return locks["missed"]("30 7 * * *", instant, ended, "Europe/Berlin")
+
+        ran = at(6, 37, day=17)  # the direction check of 07:30 in December
+        self.assertFalse(missed(at(6, 31, day=18), ran))
+        self.assertFalse(missed(at(12, day=18), ran))
+        self.assertTrue(missed(at(6, 31, day=19), ran))
+        self.assertTrue(missed(at(6, 31, day=18), at(6, 29, day=17)))
+
+
+class Rendering(unittest.TestCase):
+    def schedule(self):
+        return locks["parse_schedule"](REGISTRY)
+
+    def render(self, job, vendor):
+        run = next(r for r in self.schedule()["runs"] if (r["job"], r["vendor"], r["host"]) == (job, vendor, "mac"))
+        return installer["launcher"](run, self.schedule(), installer["reader"](ROOT), "/co/tiling-mac")
+
+    def test_per_vendor(self):
+        claude, gpt = self.render("builder", "claude"), self.render("builder", "gpt")
+        self.assertIn("You are Claude on Mac", claude)
+        self.assertIn("`opus`", claude)
+        self.assertIn("`PIPELINE_VENDOR=claude`", claude)
+        self.assertIn("You are GPT on Mac", gpt)
+        self.assertIn("`gpt-6.3-astra` with `medium` reasoning", gpt)
+        self.assertIn("`PIPELINE_VENDOR=gpt`", gpt)
+        for text in (claude, gpt):
+            self.assertIn("`/co/tiling-mac`", text)
+            self.assertIn("`/co/tiling-mac-worktrees`", text)
+            self.assertIn("PIPELINE_HOST=Mac", text)
+            self.assertNotIn("{{", text)
+
+    def test_every_launcher_renders(self):
+        for path in (ROOT / "pipeline" / "launchers").rglob("*.md"):
+            values = dict(host="Mac", repo="r", worktrees="w", model="m")
+            if path.parent.name == "codex":
+                values["reasoning"] = "high"
+            installer["render"](path.read_text(), values)
+
+    def test_unknown_placeholder(self):
+        with self.assertRaisesRegex(InstallError, "unknown placeholder"):
+            installer["render"]("{{nope}}", {})
+
+    def test_value_replacement_changes_nothing_else(self):
+        for prompt in ('prompt = "old"\n', 'prompt = """\nold\n"""\n', "prompt = '''\nprompt = 1\n'''\n"):
+            text = f'version = 1\nname = "n"\n{prompt}rrule = "FREQ=HOURLY"\n[target]\ntype = "project"\n'
+            new = installer["with_values"](text, {"prompt": 'new "x" \\ ü\n\x7f'})
+            self.assertEqual(tomllib.loads(new), dict(tomllib.loads(text), prompt='new "x" \\ ü\n\x7f'))
+            self.assertEqual(new.replace(new.splitlines()[2] + "\n", ""), text.replace(prompt, ""))
+        added = installer["with_values"]('name = "n"\n[target]\ntype = "p"\n', {"status": "ACTIVE"})
+        self.assertEqual(tomllib.loads(added), {"name": "n", "status": "ACTIVE", "target": {"type": "p"}})
+        with self.assertRaises(InstallError):
+            installer["with_values"]('a.b = 1\n', {"a": "x"})
+
+    def test_recurrence_rules(self):
+        parse, times, rule = locks["parse_cron"], installer["rrule_times"], installer["rrule"]
+        for cron in ("20 * * * *", "0,30 * * * *", "30 7 * * *"):
+            self.assertEqual(times(rule(cron)), parse(cron))
+        self.assertEqual(times("RRULE:FREQ=HOURLY;INTERVAL=1;BYMINUTE=45"), parse("45 * * * *"))
+        self.assertEqual(times("FREQ=WEEKLY;BYDAY=SU,MO,TU,WE,TH,FR,SA;BYHOUR=7;BYMINUTE=30"), parse("30 7 * * *"))
+        for other in (None, "", "FREQ=HOURLY", "FREQ=HOURLY;INTERVAL=2;BYMINUTE=20", "FREQ=DAILY;BYMINUTE=30",
+                      "FREQ=WEEKLY;BYDAY=MO;BYHOUR=7;BYMINUTE=30", "FREQ=HOURLY;BYMINUTE=x",
+                      "FREQ=DAILY;BYHOUR=7;BYMINUTE=30;BYMONTH=1", "FREQ=HOURLY;BYMINUTE=20;BYSECOND=5"):
+            with self.subTest(other=other):
+                self.assertIsNone(times(other))
+
+
+def automation(home, name, directory, prompt="old"):
+    path = home / ".codex" / "automations" / directory / "automation.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text(f'version = 1\nid = "{directory}"\nname = "{name}"\nprompt = "{prompt}"\n'
+                    'status = "PAUSED"\nrrule = "FREQ=HOURLY"\nmodel = "old-model"\ncwds = ["/co/tiling-mac"]\n'
+                    'target = { type = "project", project_id = "p1" }\n')
+    return path
+
+
+APP = {"mac": "Library/Application Support/Claude", "linux": ".config/Claude"}
+
+
+def app_tasks(home, host, crons, **changes):
+    """What the Claude app holds once the owner has scheduled these jobs."""
+    path = home / APP[host] / "claude-code-sessions" / "account" / "org" / "scheduled-tasks.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tasks = [dict({"id": f"tiling-mac-{job}", "cronExpression": cron, "enabled": True, "model": "claude-opus-5-5",
+                   "filePath": str(home / f".claude/scheduled-tasks/tiling-mac-{job}/SKILL.md")},
+                  **changes.get(job, {})) for job, cron in crons.items()]
+    path.write_text(json.dumps({"scheduledTasks": tasks}))
+    return path
+
+
+NAMES = ("TilingMac GPT builder", "TilingMac GPT reviewer", "TilingMac direction check", "TilingMac retrospective")
+CRONS = {"builder": "0,20,40 * * * *", "reviewer": "10,40 * * * *", "direction": "30 6 * * *", "retro": "30 8 * * *"}
+# The janitor's timer on each host, beside the installed ci/pipeline-run.
+SCRIPT = ".local/bin/tiling-mac-pipeline-run"
+TIMERS = {"mac": ["Library/LaunchAgents/io.tiling-mac.janitor.plist"],
+          "linux": [".config/systemd/user/tiling-mac-janitor.service", ".config/systemd/user/tiling-mac-janitor.timer"]}
+ENABLED = ".config/systemd/user/timers.target.wants/tiling-mac-janitor.timer"
+
+
+def enable(home):
+    """What `systemctl --user enable` leaves behind."""
+    link = home / ENABLED
+    link.parent.mkdir(parents=True)
+    link.symlink_to(home / TIMERS["linux"][1])
+RRULES = {NAMES[0]: "FREQ=HOURLY;INTERVAL=1;BYMINUTE=20;BYSECOND=0",
+          NAMES[1]: "FREQ=HOURLY;INTERVAL=1;BYMINUTE=45;BYSECOND=0",
+          NAMES[2]: "FREQ=DAILY;BYHOUR=7;BYMINUTE=30;BYSECOND=0",
+          NAMES[3]: "FREQ=DAILY;BYHOUR=9;BYMINUTE=30;BYSECOND=0"}
+
+
+class Timers(unittest.TestCase):
+    """The janitor's launchd agent and systemd units, rendered from a registry run."""
+
+    def run_of(self, host, cron):
+        return {"job": "janitor", "vendor": "script", "host": host, "cron": cron, "enabled": True}
+
+    def test_launchd_plist(self):
+        script = Path("/h/.local/bin/tiling-mac-pipeline-run")
+        text = installer["launchd_plist"](self.run_of("mac", "25,55 * * * *"), script, "/co/a <b> & c", Path("/h"))
+        self.assertEqual(plistlib.loads(text.encode()), {
+            "Label": "io.tiling-mac.janitor",
+            "ProgramArguments": ["/usr/bin/env", "python3", str(script), "janitor", "--host", "mac",
+                                 "--checkout", "/co/a <b> & c"],
+            "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+            "StartCalendarInterval": [{"Minute": 25}, {"Minute": 55}],
+            "StandardOutPath": "/h/Library/Logs/tiling-mac-janitor.log",
+            "StandardErrorPath": "/h/Library/Logs/tiling-mac-janitor.log", "ProcessType": "Background"})
+        daily = installer["launchd_plist"](self.run_of("mac", "5 7,19 * * *"), script, "/co", Path("/h"))
+        self.assertEqual(plistlib.loads(daily.encode())["StartCalendarInterval"],
+                         [{"Hour": 7, "Minute": 5}, {"Hour": 19, "Minute": 5}])
+
+    def test_systemd_units(self):
+        script = Path("/h/.local/bin/tiling-mac-pipeline-run")
+        service, timer = installer["systemd_units"](self.run_of("linux", "5,55 * * * *"), script, '/co/a b%h$x"y')
+        self.assertIn("Type=oneshot\n", service)
+        self.assertIn('Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"\n', service)
+        self.assertIn('ExecStart="/usr/bin/env" "python3" "/h/.local/bin/tiling-mac-pipeline-run" "janitor" '
+                      '"--host" "linux" "--checkout" "/co/a b%%h$$x\\"y"\n', service)
+        self.assertIn("OnCalendar=*-*-* *:05,55:00\nPersistent=true\n", timer)
+        self.assertIn("WantedBy=timers.target\n", timer)
+        _, daily = installer["systemd_units"](self.run_of("linux", "30 7,19 * * *"), script, "/co")
+        self.assertIn("OnCalendar=*-*-* 7,19:30:00\n", daily)
+
+
+class Command(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def install(self, *args, host="mac", root=None, source=ROOT, cwd=None):
+        command = [sys.executable, str(INSTALL), "--host", host, "--root", str(root or self.root)]
+        if source:
+            command += ["--source", str(source)]
+        env = {k: v for k, v in os.environ.items() if k not in ("CODEX_HOME", "GIT_DIR", "GIT_WORK_TREE")}
+        return subprocess.run([*command, *args], capture_output=True, text=True, cwd=cwd, env=env, timeout=60)
+
+    def files(self, root=None):
+        root = root or self.root
+        return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+    def source(self, registry):
+        """The repository's launchers beside another registry."""
+        source = self.root / "source"
+        source.mkdir(exist_ok=True)
+        shutil.copytree(ROOT / "pipeline", source / "pipeline", dirs_exist_ok=True)
+        (source / "ci").mkdir(exist_ok=True)
+        shutil.copy(ROOT / "ci" / "pipeline-run", source / "ci")
+        (source / "pipeline" / "registry.toml").write_text(registry)
+        return source
+
+    def install_and_drift(self, host, source):
+        """From an empty home: install, let the owner schedule the Claude tasks, then
+        every change to a launcher, schedule or enabled state is drift."""
+        home = self.root / "home"
+        home.mkdir()
+
+        def run(*args, status):
+            done = self.install(*args, "--checkout", "/co/tiling-mac", host=host, root=home, source=source)
+            self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+            return done.stdout
+
+        out = run("--check", status=1)
+        self.assertEqual(self.files(home), [])
+        out = run(status=1)  # the Claude schedules are left for the owner
+        tasks = [f".claude/scheduled-tasks/tiling-mac-{job}/SKILL.md"
+                 for job in ("builder", "direction", "retro", "reviewer")]
+        automations = [f".codex/automations/{n}/automation.toml" for n in (
+            "tilingmac-direction-check", "tilingmac-gpt-builder", "tilingmac-gpt-reviewer", "tilingmac-retrospective")]
+        self.assertEqual(self.files(home), sorted([*tasks, *automations, *TIMERS[host], SCRIPT]))
+        self.assertEqual((home / SCRIPT).read_text(), (ROOT / "ci" / "pipeline-run").read_text())
+        self.assertIn({"mac": f"launchctl bootstrap gui/$(id -u) {home / TIMERS['mac'][0]}",
+                       "linux": "systemctl --user enable --now tiling-mac-janitor.timer"}[host], out)
+        if host == "linux":
+            self.assertIn("enable the janitor's timer", run("--check", status=1))
+            enable(home)
+        for job, cron in CRONS.items():
+            self.assertIn(f"tiling-mac-{job} has no schedule: enable it in the Claude app with cron `{cron}`", out)
+        builder = (home / tasks[0]).read_text()
+        self.assertTrue(builder.startswith("---\nname: tiling-mac-builder\ndescription: "), builder)
+        self.assertIn("pipeline/jobs/builder.md", builder)
+        self.assertIn("/co/tiling-mac-worktrees", builder)
+        for name, job in zip(NAMES, ("builder", "reviewer", "direction", "retro")):
+            data = tomllib.loads((home / ".codex/automations" / name.lower().replace(" ", "-")
+                                  / "automation.toml").read_text())
+            self.assertIn(f"pipeline/jobs/{job}.md", data["prompt"])
+            self.assertEqual(
+                (data["name"], data["status"], data["rrule"], data["model"], data["reasoning_effort"], data["cwds"]),
+                (name, "ACTIVE", RRULES[name], "gpt-6.3-astra", "medium", ["/co/tiling-mac"]))
+            self.assertEqual(data["model_prompt_sha256"], hashlib.sha256(data["prompt"].encode()).hexdigest())
+        self.assertNotEqual(run("--check", status=1), "")  # not clean while no Claude task runs
+        state = app_tasks(home, host, CRONS)
+        self.assertEqual(run("--check", status=0), "")
+        self.assertEqual(run(status=0), "")
+
+        for edited in (home / tasks[3], home / automations[1]):
+            with self.subTest(edited=edited):
+                original = edited.read_text()
+                edited.write_text(original.replace("off switches", "nothing"))
+                out = run("--check", status=1)
+                self.assertIn(str(edited), out)
+                self.assertEqual(len(out.splitlines()), 1, out)
+                edited.write_text(original)
+
+        for name in (*TIMERS[host], SCRIPT):
+            with self.subTest(timer=name):
+                path = home / name
+                original = path.read_text()
+                path.write_text(original + "\n# edited\n")
+                out = run("--check", status=1)
+                self.assertIn(f"{path}: differs", out)
+                self.assertEqual(len(out.splitlines()), 1, out)
+                # Rewritten; a changed unit or agent has to be loaded again, the script not.
+                out = run(status=0 if name == SCRIPT else 1)
+                self.assertIn(f"wrote {path}", out)
+                if name != SCRIPT:
+                    self.assertIn("launchctl bootstrap" if host == "mac" else "systemctl --user restart", out)
+                self.assertEqual(path.read_text(), original)
+                self.assertEqual(run("--check", status=0), "")
+
+        daily = home / automations[0]
+        for key, value in (("rrule", "FREQ=HOURLY;INTERVAL=1;BYMINUTE=30"), ("model", "other"),
+                           ("reasoning_effort", "low")):
+            with self.subTest(key=key):
+                daily.write_text(re.sub(rf"(?m)^{key} = .*$", f'{key} = "{value}"', daily.read_text()))
+                out = run("--check", status=1)
+                self.assertIn(f'{daily}: {key} of "{NAMES[2]}" differs', out)
+                self.assertIn(f'wrote {key} of', run(status=0))
+                self.assertEqual(run("--check", status=0), "")
+
+        daily.write_text(daily.read_text().replace('"ACTIVE"', '"PAUSED"'))
+        for args in (("--check",), ()):
+            out = run(*args, status=1)
+            self.assertIn(f'{daily}: "{NAMES[2]}" is paused by hand, not in the registry', out)
+            self.assertEqual(len(out.splitlines()), 1, out)
+        daily.write_text(daily.read_text().replace('"PAUSED"', '"ACTIVE"'))  # resumed in the app
+
+        for change, said in (({"cronExpression": "40 * * * *"}, "has cron `40 * * * *`: set `10,40 * * * *`"),
+                             ({"cronExpression": None}, "has cron `None`"), ({"enabled": False}, "is disabled"),
+                             ({"model": "claude-sonnet-5-6"}, "has model `claude-sonnet-5-6`"),
+                             ({"filePath": "/elsewhere/SKILL.md"}, "reads /elsewhere/SKILL.md")):
+            with self.subTest(change=change):
+                app_tasks(home, host, CRONS, reviewer=change)
+                for args in (("--check",), ()):
+                    out = run(*args, status=1)
+                    self.assertIn(f"tiling-mac-reviewer {said}", out)
+                    self.assertEqual(len(out.splitlines()), 1, out)
+        state.write_text("{")
+        self.assertIn(f"{state}: cannot read", run("--check", status=1))
+
+    def test_this_projects_registry(self):
+        """From an empty home: exactly the enabled runs are installed, with a clean check
+        once the owner has scheduled the Claude tasks."""
+        home = self.root / "home"
+        home.mkdir()
+        done = self.install("--checkout", "/co/tiling-mac", root=home)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual(self.files(home), sorted([
+            ".claude/scheduled-tasks/tiling-mac-builder/SKILL.md", ".claude/scheduled-tasks/tiling-mac-retro/SKILL.md",
+            ".codex/automations/tilingmac-gpt-reviewer/automation.toml",
+            ".codex/automations/tilingmac-direction-check/automation.toml", *TIMERS["mac"], SCRIPT]))
+        app_tasks(home, "mac", {"builder": "32 * * * *", "retro": "15 9 * * *"})
+        for args in (("--check",), ()):
+            done = self.install(*args, "--checkout", "/co/tiling-mac", root=home)
+            self.assertEqual((done.returncode, done.stdout), (0, ""), done.stderr)
+
+    def test_pipeline_install(self):
+        """A registry with every run enabled on the Mac, then on Linux, after an idle host."""
+        other = self.root / "idle"
+        other.mkdir()
+        idle = self.source(REGISTRY)
+        for args in ((), ("--check",)):
+            done = self.install(*args, host="linux", root=other, source=idle)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(list(other.iterdir()), [])
+        everything = all_enabled(REGISTRY)
+        self.install_and_drift("mac", self.source(everything))
+        shutil.rmtree(self.root / "home")
+        swapped = everything.replace('host = "linux"', 'host = "spare"').replace('host = "mac"', 'host = "linux"') \
+            .replace('host = "spare"', 'host = "mac"')
+        self.assertTrue(all(r["enabled"] for r in locks["parse_schedule"](swapped)["runs"] if r["host"] == "linux"))
+        self.install_and_drift("linux", self.source(swapped))
+
+    def test_a_disabled_janitor_must_not_be_scheduled(self):
+        for host, path, said in (("linux", ENABLED, "systemctl --user disable --now tiling-mac-janitor.timer"),
+                                 ("mac", TIMERS["mac"][0], "launchctl bootout gui/$(id -u)/io.tiling-mac.janitor")):
+            with self.subTest(host=host):
+                home = self.root / host
+                (home / path).parent.mkdir(parents=True)
+                (home / path).write_text("x")
+                registry = re.sub(r"(?m)^enabled = true$", "enabled = false", unpaused(REGISTRY))
+                for args in (("--check",), ()):
+                    done = self.install(*args, host=host, root=home, source=self.source(registry))
+                    self.assertEqual(done.returncode, 1, done.stderr)
+                    self.assertIn(said, done.stdout)
+                self.assertEqual(self.files(home), [path])
+
+    def test_a_disabled_run_must_not_be_scheduled(self):
+        home = self.root
+        paths = [automation(home, name, f"a{n}") for n, name in enumerate(NAMES)]
+        app_tasks(home, "linux", CRONS)
+        source = self.source(REGISTRY)
+        self.assertEqual(self.install(host="linux", source=source).returncode, 1)  # the Claude tasks stay the owner's to disable
+        for path in paths:
+            path.write_text(path.read_text().replace("PAUSED", "ACTIVE"))
+        done = self.install("--check", host="Linux", source=source)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        for said in (*(f'status of "{name}" differs' for name in NAMES),
+                     *(f"tiling-mac-{job} is enabled: disable it" for job in CRONS)):
+            self.assertIn(said, done.stdout)
+        self.install(host="linux", source=source)
+        self.assertEqual({tomllib.loads(p.read_text())["status"] for p in paths}, {"PAUSED"})
+        self.assertEqual({tomllib.loads(p.read_text())["model"] for p in paths}, {"old-model"})
+
+    def test_disabled_automations_are_paused_and_none_is_created(self):
+        """A registry with the GPT jobs switched off on the Mac: an install pauses every GPT job and
+        creates none of them."""
+        source = self.source(unpaused(REGISTRY))
+        used, fresh = self.root / "used", self.root / "fresh"
+        fresh.mkdir()
+        paths = {name: automation(used, name, f"a{n}") for n, name in enumerate(NAMES)}
+        for path in paths.values():
+            path.write_text(path.read_text().replace("PAUSED", "ACTIVE"))
+        checked = self.install("--check", root=used, source=source).stdout
+        for name, path in paths.items():
+            self.assertIn(f'{path}: status of "{name}" differs', checked)
+        for home in (used, fresh):
+            self.install("--checkout", "/co/tiling-mac", root=home, source=source)
+        status = {name: tomllib.loads(path.read_text())["status"] for name, path in paths.items()}
+        self.assertEqual(status, dict.fromkeys(NAMES, "PAUSED"))
+        self.assertEqual(list(fresh.glob(".codex/automations/*/automation.toml")), [])
+        checked = self.install("--check", "--checkout", "/co/tiling-mac", root=used, source=source).stdout
+        for name in NAMES:
+            self.assertNotIn(name, checked)
+
+    def test_an_automation_paused_by_hand_stays_paused(self):
+        """The registry wants it running: an install writes the rest, leaves it paused
+        and names it; a missing one beside it is created active."""
+        home = self.root / "home"
+        by_hand = automation(home, NAMES[1], "a")
+        app_tasks(home, "mac", CRONS)
+        source = self.source(all_enabled(REGISTRY))
+        said = f'{by_hand}: "{NAMES[1]}" is paused by hand, not in the registry: resume it in the Codex app, ' \
+               'or record the pause'
+        before = by_hand.read_text()
+        done = self.install("--check", "--checkout", "/co/tiling-mac", root=home, source=source)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn(said, done.stdout)
+        self.assertEqual(by_hand.read_text(), before)
+        done = self.install("--checkout", "/co/tiling-mac", root=home, source=source)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn(said, done.stdout)
+        data = tomllib.loads(by_hand.read_text())
+        self.assertEqual((data["status"], data["rrule"], data["model"], data["reasoning_effort"]),
+                         ("PAUSED", RRULES[NAMES[1]], "gpt-6.3-astra", "medium"))
+        self.assertIn("pipeline/jobs/reviewer.md", data["prompt"])
+        created = tomllib.loads((home / ".codex/automations/tilingmac-gpt-builder/automation.toml").read_text())
+        self.assertEqual(created["status"], "ACTIVE")
+        done = self.install("--check", "--checkout", "/co/tiling-mac", root=home, source=source)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual([line for line in done.stdout.splitlines() if NAMES[1] in line], [said])
+
+    def test_a_paused_run(self):
+        """In the registry's table: an active automation is paused, a paused one is no
+        drift, a missing one is not created, and an enabled Claude task is one to disable."""
+        home = self.root / "home"
+        active = automation(home, NAMES[1], "a")
+        active.write_text(active.read_text().replace("PAUSED", "ACTIVE"))
+        app_tasks(home, "mac", CRONS)
+        source = self.source(paused(all_enabled(REGISTRY), ("reviewer", "gpt"), ("direction", "gpt"),
+                                    ("reviewer", "claude")))
+        missing = home / ".codex/automations/tilingmac-direction-check"
+        disable = "Claude task tiling-mac-reviewer is enabled while the registry pauses it: disable it in the Claude app"
+
+        def run(*args):
+            return self.install(*args, "--checkout", "/co/tiling-mac", root=home, source=source)
+
+        done = run("--check")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn(f'prompt, status, rrule, model, reasoning_effort of "{NAMES[1]}" differs', done.stdout)
+        self.assertIn(disable, done.stdout)
+        done = run()
+        self.assertEqual(done.returncode, 1, done.stderr)  # the Claude task is the owner's to disable
+        self.assertIn(disable, done.stdout)
+        data = tomllib.loads(active.read_text())
+        self.assertEqual((data["status"], data["rrule"], data["model"]), ("PAUSED", RRULES[NAMES[1]], "gpt-6.3-astra"))
+        self.assertFalse(missing.exists())
+        self.assertTrue((home / ".claude/scheduled-tasks/tiling-mac-reviewer/SKILL.md").is_file())
+
+        app_tasks(home, "mac", CRONS, reviewer={"enabled": False})
+        for args in (("--check",), ()):
+            done = run(*args)
+            self.assertEqual((done.returncode, done.stdout), (0, ""), done.stderr)
+        self.assertFalse(missing.exists())
+        active.write_text(active.read_text().replace('"gpt-6.3-astra"', '"other"'))  # the rest still counts
+        self.assertIn(f'model of "{NAMES[1]}" differs', run("--check").stdout)
+        self.assertEqual(run().returncode, 0)
+        data = tomllib.loads(active.read_text())
+        self.assertEqual((data["status"], data["model"]), ("PAUSED", "gpt-6.3-astra"))
+
+    def test_existing_automations_are_replaced_and_new_ones_join_their_project(self):
+        home = self.root
+        existing = automation(home, NAMES[0], "a")
+        self.install("--checkout", "/co/tiling-mac", source=self.source(all_enabled(REGISTRY)))
+        data = tomllib.loads(existing.read_text())
+        self.assertEqual((data["status"], data["rrule"], data["model"], data["id"]),
+                         ("PAUSED", RRULES[NAMES[0]], "gpt-6.3-astra", "a"))
+        created = tomllib.loads((home / ".codex/automations/tilingmac-gpt-reviewer/automation.toml").read_text())
+        self.assertEqual(created["target"], {"type": "project", "project_id": "p1"})
+
+    def test_duplicate_and_broken_automations_are_reported_not_overwritten(self):
+        automation(self.root, NAMES[1], "b")
+        automation(self.root, NAMES[1], "c")
+        broken = self.root / ".codex" / "automations" / "tilingmac-gpt-builder" / "automation.toml"
+        broken.parent.mkdir()
+        broken.write_text("=")
+        for args in ((), ("--check",)):
+            done = self.install(*args, "--checkout", "/co", source=self.source(all_enabled(REGISTRY)))
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertIn(f"{broken}: exists but is not a readable automation", done.stdout)
+            self.assertIn(f'"{NAMES[1]}" exists 2 times', done.stdout)
+        self.assertEqual(broken.read_text(), "=")
+
+    def test_the_selections_follow_the_registry(self):
+        def select(*args, source=ROOT):
+            done = subprocess.run([sys.executable, str(INSTALL), "--print", *args, "--source", str(source)],
+                                  capture_output=True, text=True, timeout=60)
+            return done.returncode, done.stdout
+
+        self.assertEqual(select("gpt", "frontier"), (0, "gpt-6.3-astra\n"))
+        self.assertEqual(select("claude", "standard"), (0, "sonnet\n"))
+        changed = self.source(all_enabled(REGISTRY).replace("gpt-6.3-astra", "gpt-next").replace('reasoning = "medium"',
+                                                                                       'reasoning = "low"'))
+        self.assertEqual(select("gpt", "frontier", source=changed), (0, "gpt-next\n"))
+        self.assertEqual(select("gpt", "reasoning", source=changed), (0, "low\n"))
+        self.assertEqual(select("claude", "reasoning")[0], 2)
+        self.install("--checkout", "/co", source=changed)
+        data = tomllib.loads((self.root / ".codex/automations/tilingmac-gpt-reviewer/automation.toml").read_text())
+        self.assertEqual((data["model"], data["reasoning_effort"]), ("gpt-next", "low"))
+        self.assertIn("`gpt-next` with `low` reasoning", data["prompt"])
+
+    def test_errors_write_nothing(self):
+        done = self.install(host="windows")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("no runs for host", done.stderr)
+        source = self.root / "source"
+        (source / "pipeline" / "launchers" / "claude").mkdir(parents=True)
+        (source / "pipeline" / "registry.toml").write_text(MODELS + run_entry() + run_entry(job="retro"))
+        (source / "pipeline" / "launchers" / "claude" / "builder.md").write_text("fine\n")
+        (source / "pipeline" / "launchers" / "claude" / "retro.md").write_text("{{unknown}}\n")
+        done = self.install(source=source, root=self.root / "home")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("unknown placeholder", done.stderr)
+        self.assertFalse((self.root / "home").exists())
+        (source / "pipeline" / "launchers" / "claude" / "retro.md").unlink()
+        done = self.install(source=source, root=self.root / "home")
+        self.assertIn("cannot read pipeline/launchers/claude/retro.md", done.stderr)
+
+    def test_reads_origin_dev_and_names_the_main_checkout(self):
+        repo = self.root / "checkout"
+        launcher = repo / "pipeline" / "launchers" / "claude" / "builder.md"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("from dev, in {{repo}}\n")
+        (repo / "pipeline" / "registry.toml").write_text(MODELS + run_entry())
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                           check=True, capture_output=True)
+
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "x")
+        git("update-ref", "refs/remotes/origin/dev", "HEAD")
+        git("worktree", "add", "-q", "--detach", str(self.root / "worktree"))
+        launcher.write_text("edited, not on dev\n")
+        done = self.install(source=None, cwd=self.root / "worktree", root=self.root / "home")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("tiling-mac-builder has no schedule", done.stdout)
+        text = (self.root / "home/.claude/scheduled-tasks/tiling-mac-builder/SKILL.md").read_text()
+        self.assertIn(f"from dev, in {repo.resolve()}\n", text)
+        outside = self.install(source=None, cwd=self.root / "home", root=self.root / "home")
+        self.assertEqual(outside.returncode, 2, outside.stdout)
+
+
+SNIPPET = """GH_TOKEN="$(python3 "$PIPELINE_DIR/pipeline-token")" || exit 1
+test -n "$GH_TOKEN" || exit 1
+export GH_TOKEN
+"""
+JOBS = sorted((ROOT / "pipeline" / "jobs").glob("*.md"))
+
+# What the reference this was ported from says about itself and must not say here.
+LEFTOVER = re.compile(r"(?i)mycelisp(?!-lang)|\bmyc\b|e-lang|SPEC\.md|cargo|clippy|ci/quiet|--text\b|ci/docs-only|ci/text-checks"
+                      r"|same-vendor|pipeline-coordination|trace-impact|traceability|phase-0")
+
+
+class JobFiles(unittest.TestCase):
+    def test_every_job_has_a_file_and_the_ai_jobs_a_launcher_per_vendor(self):
+        self.assertEqual([p.stem for p in JOBS], sorted(locks["JOBS"]))
+        for vendor in ("claude", "codex"):
+            self.assertEqual(sorted(p.stem for p in (ROOT / "pipeline/launchers" / vendor).glob("*.md")),
+                             sorted(set(locks["JOBS"]) - {"janitor"}))
+
+    def test_host_neutral_and_one_form_of_the_token(self):
+        for path in [*JOBS, *(ROOT / "pipeline" / "launchers").rglob("*.md")]:
+            with self.subTest(path=path.relative_to(ROOT)):
+                text = path.read_text()
+                for forbidden in ("/Users/", "/home/", "mktemp -t"):
+                    self.assertNotIn(forbidden, text)
+                self.assertNotIn("GH_TOKEN=$(", text.replace(SNIPPET, ""))
+                self.assertNotIn('GH_TOKEN="$(', text.replace(SNIPPET, ""))
+
+    def test_each_job_has_the_snippet_safeguards_and_gate(self):
+        for path in JOBS:
+            with self.subTest(job=path.stem):
+                text = path.read_text()
+                self.assertEqual(text.count("```sh\n" + SNIPPET + "```"), 1)
+                self.assertIn("| Write | Safeguard |", text)
+                if path.stem == "janitor":
+                    self.assertIn("uses no model and skips it", text)
+                else:
+                    self.assertIn("At the start and again before each new item, run `ci/usage-gate`", text)
+
+    AI_JOBS = [p for p in JOBS if p.stem != "janitor"]
+
+    def test_the_reviewer_job_answers_follow_ups_after_the_reviews(self):
+        reviewer = (ROOT / "pipeline/jobs/reviewer.md").read_text()
+        self.assertEqual(reviewer.count("## Follow-ups after every merge"), 1)
+        step = reviewer.split("## Follow-ups after every merge")[1]
+        # Extracted from origin/dev with the file it loads, never the working tree's copy.
+        self.assertIn('for name in pipeline-followups merge-reviewed; do\n', step)
+        self.assertIn('git show "${dev_sha}:ci/$name" > "$private_dir/$name"', step)
+        for said in ('python3 "$private_dir/pipeline-followups" --repo <owner/repo>\n', "lock take review-<pr>",
+                     'python3 "$private_dir/pipeline-followups" --repo <owner/repo> <pr>', "right before",
+                     "<!-- pipeline-followups: #<pr> -->", "Follow-ups from #<pr>", "Follow-ups: none"):
+            self.assertIn(said, step)
+        # One path for every case: the step that followed the job's own merge is gone.
+        self.assertNotIn("Follow-ups from #", reviewer.split("5. **Decide.**")[1].split("6. Remove")[0])
+
+    def test_the_direction_check_sorts_the_follow_ups(self):
+        direction = (ROOT / "pipeline/jobs/direction.md").read_text()
+        report = direction.split("**Report.**")[1].split("**Never**")[0]
+        self.assertIn("**Follow-ups**", report)
+        for group in ("worth planning", "already covered", "fixed since", "not worth doing"):
+            self.assertIn(group, report)
+        self.assertIn("not one of the three proposals", report)
+        self.assertIn("never close or label a follow-ups issue", direction)
+
+    def test_the_janitor_extracts_the_follow_ups_command_wherever_it_is_listed(self):
+        step = (ROOT / "pipeline/jobs/janitor.md").read_text().split("2. Use a fresh private directory")[1]
+        scripts = runpy.run_path(str(HERE / "pipeline-run"))["SCRIPTS"]
+        for name in scripts:
+            self.assertIn(f"`ci/{name}`", step)
+        self.assertIn("pipeline-followups", scripts)
+        self.assertIn("merge-reviewed", scripts)
+
+    def test_every_ai_job_checks_drift_and_rereads_its_job_file_after_the_fetch(self):
+        start = (ROOT / "docs/pipeline.md").read_text().split("## Start of every run (all jobs)")[1]
+        fetch = start.split("\n## ")[0].split("3. **Fetch.**")[1]
+        after = fetch.split("dev_sha=$(", 1)[1]
+        for command in ('git show "${dev_sha}:pipeline/jobs/<job>.md"', 'git show "${dev_sha}:ci/pipeline-install"',
+                        'python3 "$private_dir/pipeline-install" --host "$PIPELINE_HOST" --check'):
+            self.assertIn(command, after)
+        for path in self.AI_JOBS:
+            with self.subTest(job=path.stem):
+                self.assertIn("**Drift check.**", path.read_text())
+
+    def test_models_come_from_the_registry(self):
+        for path in [*JOBS, ROOT / "docs/pipeline.md"]:
+            with self.subTest(path=path.name):
+                self.assertEqual(re.findall(r"(?i)\b(?:opus|sonnet|haiku|astra|gpt-\d[\w.-]*)\b", path.read_text()), [])
+        reviewer = (ROOT / "pipeline/jobs/reviewer.md").read_text()
+        # Both vendors review natively: the launcher sets the model, no nested CLI does.
+        self.assertIn("the registry's GPT `frontier` model and `reasoning`, which the launcher sets", reviewer)
+        self.assertNotIn("codex exec", reviewer)
+        builder = (ROOT / "pipeline/jobs/builder.md").read_text()
+        self.assertIn("--print claude <class>", builder)
+        self.assertIn("--print gpt reasoning", builder)
+        self.assertIn('-m <model>', builder)  # fixes keep the implementer's model
+
+    # Every GitHub write of a job, and what its safeguard has to say.
+    WRITES = {
+        "builder": {"branch push": "fast-forward", "claim": "oldest active", "labels": "read again",
+                    "label creation": "already exists", "comments": "run ID", "pull request": "open one",
+                    "implementation issue": "pipeline-plan", "design expansion issue": "pipeline-design",
+                    "lock and run-record refs": "fast-forward"},
+        "reviewer": {"review comment": "run ID", "other comments": "run ID", "labels": "read again",
+                     "label creation": "already exists", "merge": "ci/merge-reviewed",
+                     "merged branch deletion": "reviewed", "branch update": "expected head", "follow-up issue": "by title",
+                     "`Follow-ups: none` comment": "pipeline-followups <pr>",
+                     "issue for a CI failure outside the change": "open and closed",
+                     "lock and run-record refs": "fast-forward"},
+        "janitor": {"labels": "read again", "label creation": "already exists", "comments": "run ID",
+                    "status issue": "by its label", "lock and run-record refs": "fast-forward"},
+        "direction": {"label creation": "already exists", "report issue": "by title", "report part": "first part",
+                      "closing the previous report": "closed", "lock and run-record refs": "fast-forward"},
+        "retro": {"label creation": "already exists", "report issue": "by title", "branch push": "once",
+                  "pull request": "open one", "lock and run-record refs": "fast-forward"},
+    }
+
+    def test_every_write_names_its_safeguard(self):
+        for path in JOBS:
+            table = path.read_text().split("| Write | Safeguard |\n|---|---|\n")[1].split("\n\n")[0]
+            rows = dict(line.strip("| ").split(" | ", 1) for line in table.splitlines())
+            for write, said in self.WRITES[path.stem].items():
+                with self.subTest(job=path.stem, write=write):
+                    self.assertTrue(any(name.startswith(write) and said in safeguard
+                                        for name, safeguard in rows.items()), rows)
+
+    def test_nothing_is_left_of_the_reference_project(self):
+        files = [p for top in ("pipeline", "docs", ".github", ".pipeline") for p in (ROOT / top).rglob("*") if p.is_file()]
+        for path in [*files, ROOT / "AGENTS.md"]:
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertEqual([line for line in path.read_text().splitlines() if LEFTOVER.search(line)], [])
+                # The repository is public: no path of somebody's home directory.
+                self.assertNotRegex(path.read_text(), r"/Users/|/home/")
+
+    def test_nobody_runs_the_app_on_the_mac(self):
+        """Every prompt that reaches an implementer or a reviewer carries the rule."""
+        rule = "Never build, run or test the app on the Mac"
+        for path in (*(ROOT / "pipeline/launchers").rglob("*.md"), *self.AI_JOBS, ROOT / "AGENTS.md", ROOT / "docs/review.md",
+                     ROOT / "docs/pipeline.md"):
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertIn(rule, path.read_text())
+        builder = (ROOT / "pipeline/jobs/builder.md").read_text()
+        block = re.search(r"```text\n(Never build, run or test the app on the Mac.*?)```", builder, re.S)
+        self.assertTrue(block, "the builder has the paragraph that goes into every prompt it writes")
+        self.assertGreaterEqual(builder.count("[the rule above](#no-runs-on-the-mac)"), 2)  # fixes and new items
+
+    def test_the_builder_labels_only_green_pull_requests(self):
+        builder = (ROOT / "pipeline/jobs/builder.md").read_text()
+        for said in ('"$private_dir/pipeline-checks" wait', "without a `review:` label", "only then set `review:needed`"):
+            self.assertIn(said, builder)
+
+    def test_links_resolve(self):
+        def anchors(path):
+            return {re.sub(r"[^\w\- ]", "", line.lstrip("#").strip().lower()).replace(" ", "-")
+                    for line in path.read_text().splitlines() if line.startswith("#")}
+
+        for path in [*JOBS, ROOT / "docs/pipeline.md", ROOT / "docs/review.md", ROOT / "AGENTS.md"]:
+            for target in re.findall(r"\]\(([^)\s]+)\)", path.read_text()):
+                if target.startswith("http"):
+                    continue
+                name, _, anchor = target.partition("#")
+                linked = (path.parent / name).resolve() if name else path
+                with self.subTest(source=path.relative_to(ROOT), target=target):
+                    self.assertTrue(linked.exists())
+                    if anchor and linked.suffix == ".md":
+                        self.assertIn(anchor, anchors(linked))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# The CI pipeline. The job `ci` of .github/workflows/ci.yml runs it on a GitHub-hosted
+# macOS runner. Every step must pass.
+#
+# It refuses to run anywhere else. The app needs macOS, so there is no container to
+# put it in, and this project never builds or tests it on a developer's Mac: a test
+# that runs away there takes the whole machine with it (AGENTS.md).
+set -euo pipefail
+if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
+  echo "ci/run: refused: it runs only on a GitHub-hosted runner. Push the branch and read its checks (docs/pipeline.md, CI on GitHub Actions)." >&2
+  exit 2
+fi
+cd "$(dirname "$0")/.."
+
+step() { echo; echo "== $*"; }
+
+step "versions"
+sw_vers
+swift --version
+
+step "swift build"
+swift build
+
+step "swift test"
+swift test
+
+step "make app (ad hoc signature)"
+make app SIGN_IDENTITY=-
+codesign --verify --strict .build/TilingMac.app
+
+step "the pipeline's scripts and texts"
+ci/test-scripts
+
+echo; echo "== CI passed"

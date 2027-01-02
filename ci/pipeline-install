@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""Writes the pipeline's launchers and their schedules onto a host, from
+pipeline/registry.toml and pipeline/launchers/ (docs/pipeline.md, Job definitions).
+
+    ci/pipeline-install --host NAME [--check] [--root DIR] [--source DIR] [--checkout DIR]
+    ci/pipeline-install --print VENDOR KEY [--source DIR]
+
+Codex automations are files (<codex home>/automations/*/automation.toml): an
+enabled run's automation is created when missing, and its prompt, status, rrule,
+model and reasoning effort are set from the registry. The automation of a
+disabled or paused run is paused, and none is created for it. An existing
+automation is never switched on: one that was paused by hand stays paused and is
+listed for the owner.
+
+Of a Claude scheduled task it writes the prompt
+(<root>/.claude/scheduled-tasks/tiling-mac-<job>/SKILL.md). Schedule, enabled state
+and model are kept by the Claude app, which only the app itself may change: they
+are read from its scheduled-tasks.json and every difference is listed for the
+owner.
+
+The janitor's run is a plain timer, a launchd agent on macOS and a systemd user
+timer on Linux, that runs a copy of ci/pipeline-run installed as
+<root>/.local/bin/tiling-mac-pipeline-run. It writes these files and never calls
+launchctl or systemctl: what has to be loaded or enabled is listed for the owner.
+
+--check changes nothing and prints what differs. --print prints one model
+selection of the registry (KEY: frontier, standard, light or reasoning).
+
+The registry, launchers and ci/pipeline-run come from origin/dev (--source reads them from a
+directory instead, for tests). --root replaces the home directory. --checkout
+names the main checkout the launchers point at; by default the one of the
+current directory.
+
+Exit: 0 done or no drift; 1 drift, or something is left for the owner; 2 error.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import plistlib
+import re
+import runpy
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+locks = runpy.run_path(str(Path(__file__).resolve().with_name("pipeline-lock")))
+PLACEHOLDER = re.compile(r"\{\{(.*?)\}\}")
+# The directory of pipeline/launchers for each vendor.
+LAUNCHERS = {"claude": "claude", "gpt": "codex"}
+# Where the Claude app keeps its data, under the home directory.
+CLAUDE_APP = {"mac": "Library/Application Support/Claude", "linux": ".config/Claude"}
+
+
+# The janitor's timer: its names, and the PATH it needs (launchd's own is bare).
+AGENT = "io.tiling-mac.janitor"
+UNIT = "tiling-mac-janitor"
+MAC_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+LINUX_PATH = "%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+
+class InstallError(RuntimeError):
+    pass
+
+
+def git(*args):
+    done = subprocess.run(["git", *args], capture_output=True, text=True)
+    if done.returncode:
+        raise InstallError(f"git {' '.join(args)}: {done.stderr.strip()}")
+    return done.stdout
+
+
+def reader(source):
+    """A function from a repository path to its text."""
+    if source is None:
+        return lambda path: git("show", f"origin/dev:{path}")
+
+    def read(path):
+        try:
+            return (Path(source) / path).read_text()
+        except OSError as error:
+            raise InstallError(f"cannot read {path} in {source}: {error.strerror}") from error
+
+    return read
+
+
+def checkout_of(explicit, source):
+    if explicit:
+        return str(Path(explicit))
+    try:
+        common = git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    except InstallError:
+        if source is None:
+            raise
+        return str(Path(source).resolve())
+    return str(Path(common).parent)
+
+
+def render(template, values):
+    def fill(match):
+        if match[1] not in values:
+            raise InstallError(f"unknown placeholder {{{{{match[1]}}}}}")
+        return values[match[1]]
+
+    return PLACEHOLDER.sub(fill, template)
+
+
+def launcher(run, schedule, read, checkout):
+    """The rendered prompt of a run."""
+    vendor = run["vendor"]
+    models = schedule["models"][vendor]
+    values = {"host": run["host"].capitalize(), "repo": checkout, "worktrees": checkout + "-worktrees",
+              "model": models["frontier"]}
+    if "reasoning" in models:
+        values["reasoning"] = models["reasoning"]
+    return render(read(f"pipeline/launchers/{LAUNCHERS[vendor]}/{run['job']}.md"), values).rstrip("\n") + "\n"
+
+
+def skill(run, prompt):
+    return (f"---\nname: tiling-mac-{run['job']}\n"
+            f"description: TilingMac pipeline {run['job']} on {run['host'].capitalize()} (cron {run['cron']})\n"
+            f"---\n\n{prompt}")
+
+
+def automations(codex_home):
+    """name -> [(path, parsed)] of the Codex automations."""
+    found = {}
+    for path in sorted(codex_home.glob("automations/*/automation.toml")):
+        try:
+            data = tomllib.loads(path.read_text())
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue  # somebody else's broken file; a run that needs it reports it missing
+        found.setdefault(data.get("name"), []).append((path, data))
+    return found
+
+
+def toml_value(value):
+    # A JSON string, number or list of strings reads the same in TOML, but for DEL.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def with_values(text, values):
+    """The automation file with only these top-level keys replaced, or added."""
+    expected = dict(tomllib.loads(text), **values)
+    for key, value in values.items():
+        lines = text.splitlines(keepends=True)
+        entry = f"{key} = {toml_value(value)}\n"
+        start = next((i for i, line in enumerate(lines) if re.match(rf"{key}\s*=", line)), None)
+        if start is None:
+            text = entry + text
+            continue
+        for end in range(start + 1, len(lines) + 1):
+            try:
+                tomllib.loads("".join(lines[start:end]))
+            except tomllib.TOMLDecodeError:
+                continue
+            text = "".join([*lines[:start], entry, *lines[end:]])
+            break
+    try:
+        if tomllib.loads(text) == expected:
+            return text
+    except tomllib.TOMLDecodeError:
+        pass
+    raise InstallError(f"cannot replace {', '.join(values)}")
+
+
+def rrule(cron):
+    """The Codex recurrence rule of a registry cron."""
+    minutes, hours = locks["parse_cron"](cron)
+    at = f"BYMINUTE={','.join(map(str, minutes))};BYSECOND=0"
+    if len(hours) == 24:
+        return f"FREQ=HOURLY;INTERVAL=1;{at}"
+    return f"FREQ=DAILY;BYHOUR={','.join(map(str, hours))};{at}"
+
+
+def rrule_times(text):
+    """(minutes, hours) a Codex recurrence rule fires at, or None for one that
+    cannot be read as a daily schedule."""
+    try:
+        rule = dict(part.split("=", 1) for part in str(text).removeprefix("RRULE:").split(";") if part)
+        freq = rule.pop("FREQ")
+        if rule.pop("INTERVAL", "1") != "1" or rule.pop("BYSECOND", "0") != "0":
+            return None
+        if freq == "WEEKLY" and set(rule.pop("BYDAY", "").split(",")) == {"MO", "TU", "WE", "TH", "FR", "SA", "SU"}:
+            freq = "DAILY"
+        minutes = sorted({int(v) for v in rule.pop("BYMINUTE").split(",")})
+        hours = rule.pop("BYHOUR", None)
+        if rule or freq not in ("HOURLY", "DAILY") or (freq == "DAILY" and hours is None):
+            return None
+        return minutes, list(range(24)) if hours is None else sorted({int(v) for v in hours.split(",")})
+    except (KeyError, ValueError):
+        return None
+
+
+def codex_settings(run, prompt, models):
+    """The values of an enabled run's automation that the registry decides."""
+    settings = {"prompt": prompt, "status": "ACTIVE", "rrule": rrule(run["cron"]), "model": models["frontier"]}
+    if "reasoning" in models:
+        settings["reasoning_effort"] = models["reasoning"]
+    return settings
+
+
+def codex_differences(data, settings, run):
+    """The keys of an automation that differ from what the registry wants."""
+    return [key for key, value in settings.items()
+            if (rrule_times(data.get(key)) != locks["parse_cron"](run["cron"]) if key == "rrule"
+                else data.get(key) != value)]
+
+
+def hashed(settings):
+    """With the hash Codex keeps beside a prompt, when the prompt is written."""
+    if "prompt" in settings:
+        settings = dict(settings, model_prompt_sha256=hashlib.sha256(settings["prompt"].encode()).hexdigest())
+    return dict(settings, updated_at=int(time.time() * 1000))
+
+
+def new_automation(identifier, name, settings, checkout, found):
+    values = {"version": 1, "id": identifier, "kind": "cron", "name": name,
+              "execution_environment": "local", "cwds": [checkout], **hashed(settings)}
+    values["created_at"] = values["updated_at"]
+    text = "".join(f"{key} = {toml_value(value)}\n" for key, value in values.items())
+    # The app's own project id can only be copied from an automation of this checkout.
+    for entries in found.values():
+        for _, data in entries:
+            target = data.get("target")
+            if data.get("cwds") == [checkout] and isinstance(target, dict) and "project_id" in target:
+                inner = ", ".join(f"{key} = {toml_value(value)}" for key, value in target.items())
+                return text + f"target = {{ {inner} }}\n"
+    return text
+
+
+def program(script, host, checkout):
+    return ["/usr/bin/env", "python3", str(script), "janitor", "--host", host, "--checkout", checkout]
+
+
+def launchd_plist(run, script, checkout, home):
+    minutes, hours = locks["parse_cron"](run["cron"])
+    if len(hours) == 24:
+        times = [{"Minute": minute} for minute in minutes]
+    else:
+        times = [{"Hour": hour, "Minute": minute} for hour in hours for minute in minutes]
+    output = str(home / "Library" / "Logs" / "tiling-mac-janitor.log")
+    return plistlib.dumps({
+        "Label": AGENT, "ProgramArguments": program(script, run["host"], checkout),
+        "EnvironmentVariables": {"PATH": MAC_PATH}, "StartCalendarInterval": times,
+        "StandardOutPath": output, "StandardErrorPath": output, "ProcessType": "Background",
+    }).decode()
+
+
+def systemd_units(run, script, checkout):
+    """(the service, the timer) as unit file texts."""
+    def quoted(word):
+        for char, escaped in (("\\", "\\\\"), ('"', '\\"'), ("%", "%%"), ("$", "$$")):
+            word = word.replace(char, escaped)
+        return f'"{word}"'
+
+    minutes, hours = locks["parse_cron"](run["cron"])
+    when = "*" if len(hours) == 24 else ",".join(map(str, hours))
+    description = "Description=TilingMac pipeline janitor (no model)\n"
+    service = (f"[Unit]\n{description}\n[Service]\nType=oneshot\nEnvironment=\"PATH={LINUX_PATH}\"\n"
+               f"ExecStart={' '.join(map(quoted, program(script, run['host'], checkout)))}\n")
+    timer = (f"[Unit]\n{description}\n[Timer]\nOnCalendar=*-*-* {when}:{','.join(f'{m:02}' for m in minutes)}:00\n"
+             "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
+    return service, timer
+
+
+def timer(run, read, checkout, home, config, check, differs):
+    """Write or compare the janitor's timer; what only launchctl or systemctl can
+    do is left for the owner."""
+    mac = run["host"] == "mac"
+    agent = home / "Library" / "LaunchAgents" / f"{AGENT}.plist"
+    units = config / "systemd" / "user"
+    enabled = units / "timers.target.wants" / f"{UNIT}.timer"
+    if not run["enabled"]:
+        if mac and agent.exists():
+            differs(f"the janitor's timer is installed: `launchctl bootout gui/$(id -u)/{AGENT}` and remove {agent}")
+        elif not mac and (enabled.exists() or enabled.is_symlink()):
+            differs(f"the janitor's timer is enabled: `systemctl --user disable --now {UNIT}.timer`")
+        return
+    script = home / ".local" / "bin" / "tiling-mac-pipeline-run"
+    files = {script: read("ci/pipeline-run")}
+    if mac:
+        files[agent] = launchd_plist(run, script, checkout, home)
+    else:
+        files[units / f"{UNIT}.service"], files[units / f"{UNIT}.timer"] = systemd_units(run, script, checkout)
+    changed = []
+    for path, text in files.items():
+        current = path.read_text() if path.is_file() else None
+        if current == text:
+            continue
+        if check:
+            differs(f"{path}: {'missing' if current is None else 'differs from the registry and origin/dev'}")
+        else:
+            write(path, text)
+            print(f"wrote {path}")
+            changed.append(path)
+    if mac:
+        if agent in changed:
+            differs(f"load the janitor's timer: `launchctl bootout gui/$(id -u)/{AGENT}; "
+                    f"launchctl bootstrap gui/$(id -u) {shlex.quote(str(agent))}`")
+    elif not enabled.exists() and not enabled.is_symlink():
+        differs(f"enable the janitor's timer: `systemctl --user daemon-reload && "
+                f"systemctl --user enable --now {UNIT}.timer`")
+    elif any(path != script for path in changed):
+        differs(f"reload the janitor's timer: `systemctl --user daemon-reload && "
+                f"systemctl --user restart {UNIT}.timer`")
+
+
+def claude_tasks(home, host, problems):
+    """id -> the entries of the Claude app's scheduled tasks."""
+    found = {}
+    pattern = f"{CLAUDE_APP[host]}/claude-code-sessions/*/*/scheduled-tasks.json"
+    for path in sorted(home.glob(pattern)):
+        try:
+            for entry in json.loads(path.read_text())["scheduledTasks"]:
+                found.setdefault(entry.get("id"), []).append(entry)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            problems.append(f"{path}: cannot read the Claude app's scheduled tasks: {error!r}")
+    return found
+
+
+def claude_differences(run, entries, path, model):
+    """What the owner has to change in the Claude app for this run."""
+    task = f"Claude task tiling-mac-{run['job']}"
+    enabled = [e for e in entries if e.get("enabled") is True]
+    if not run["enabled"] or "paused" in run:
+        why = " while the registry pauses it" if "paused" in run else ""
+        return [f"{task} is enabled{why}: disable it in the Claude app"] if enabled else []
+    if not enabled:
+        state = "is disabled" if entries else "has no schedule"
+        return [f"{task} {state}: enable it in the Claude app with cron `{run['cron']}` and prompt file {path}"]
+    if len(enabled) > 1:
+        return [f"{task} is enabled {len(enabled)} times: keep one"]
+    entry, found = enabled[0], []
+    try:
+        same = locks["parse_cron"](entry.get("cronExpression")) == locks["parse_cron"](run["cron"])
+    except locks["RegistryError"]:
+        same = False
+    if not same:
+        found.append(f"{task} has cron `{entry.get('cronExpression')}`: set `{run['cron']}` in the Claude app")
+    used = entry.get("model")
+    if used and model.lower() not in re.split(r"[^a-z0-9]+", str(used).lower()):
+        found.append(f"{task} has model `{used}`: set `{model}` in the Claude app")
+    if entry.get("filePath") and Path(entry["filePath"]).resolve() != path.resolve():
+        found.append(f"{task} reads {entry['filePath']}, not {path}: recreate it in the Claude app")
+    return found
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    handle, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    with os.fdopen(handle, "w") as out:
+        out.write(text)
+    os.chmod(name, mode)
+    os.replace(name, path)
+
+
+def install(args):
+    read = reader(args.source)
+    schedule = locks["parse_schedule"](read("pipeline/registry.toml"))
+    host = args.host.lower()
+    runs = [r for r in schedule["runs"] if r["host"] == host and r["vendor"] != "script"]
+    if not any(r["host"] == host for r in schedule["runs"]):
+        raise InstallError(f"the registry has no runs for host {args.host!r}")
+    home = Path(args.root) if args.root else Path.home()
+    codex_home = home / ".codex" if args.root else Path(os.environ.get("CODEX_HOME") or home / ".codex")
+    config = home / ".config" if args.root else Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    checkout = checkout_of(args.checkout, args.source)
+    # Render everything first, so that a bad launcher changes nothing.
+    rendered = [(run, launcher(run, schedule, read, checkout) if run["enabled"] else None) for run in runs]
+    found = automations(codex_home)
+    problems = []
+    tasks = claude_tasks(home, host, problems)
+    for line in problems:
+        print(line)
+    status = 1 if problems else 0
+
+    def differs(line):
+        nonlocal status
+        print(line)
+        status = 1
+
+    for run in schedule["runs"]:
+        if run["host"] == host and run["vendor"] == "script":
+            timer(run, read, checkout, home, config, args.check, differs)
+
+    for run, prompt in rendered:
+        if run["vendor"] == "claude":
+            path = home / ".claude" / "scheduled-tasks" / f"tiling-mac-{run['job']}" / "SKILL.md"
+            if run["enabled"]:
+                text = skill(run, prompt)
+                current = path.read_text() if path.is_file() else None
+                if current != text:
+                    if args.check:
+                        differs(f"{path}: {'missing' if current is None else 'differs from the registry launcher'}")
+                    else:
+                        write(path, text)
+                        print(f"wrote {path}")
+            for line in claude_differences(run, tasks.get(f"tiling-mac-{run['job']}", []), path,
+                                           schedule["models"]["claude"]["frontier"]):
+                differs(line)
+            continue
+        name, matches = run["name"], found.get(run["name"], [])
+        if len(matches) > 1:
+            differs(f"Codex automation \"{name}\" exists {len(matches)} times: keep one")
+            continue
+        if run["enabled"]:
+            settings = codex_settings(run, prompt.rstrip("\n"), schedule["models"]["gpt"])
+        else:
+            settings = {"status": "PAUSED"}
+        if not matches:
+            if not run["enabled"] or "paused" in run:
+                continue
+            identifier = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+            path = codex_home / "automations" / identifier / "automation.toml"
+            if path.exists():
+                differs(f"{path}: exists but is not a readable automation named \"{name}\"")
+            elif args.check:
+                differs(f"Codex automation \"{name}\" is missing")
+            else:
+                write(path, new_automation(identifier, name, settings, checkout, found))
+                print(f"created \"{name}\" in {path}")
+            continue
+        path, data = matches[0]
+        if "paused" in run:
+            settings["status"] = "PAUSED"
+        elif run["enabled"] and data.get("status") != "ACTIVE":
+            del settings["status"]  # an existing automation is never switched on
+            differs(f"{path}: \"{name}\" is paused by hand, not in the registry: "
+                    "resume it in the Codex app, or record the pause")
+        changed = codex_differences(data, settings, run)
+        if not changed:
+            continue
+        if args.check:
+            differs(f"{path}: {', '.join(changed)} of \"{name}\" differs from the registry")
+            continue
+        write(path, with_values(path.read_text(), hashed({key: settings[key] for key in changed})))
+        print(f"wrote {', '.join(changed)} of \"{name}\" in {path}")
+    return status
+
+
+def select(args):
+    """One model selection of the registry, for the job instructions."""
+    vendor, key = args.select
+    models = locks["parse_schedule"](reader(args.source)("pipeline/registry.toml"))["models"]
+    value = models.get(vendor, {}).get(key)
+    if value is None:
+        raise InstallError(f"the registry has no models.{vendor}.{key}")
+    print(value)
+    return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    what = parser.add_mutually_exclusive_group(required=True)
+    what.add_argument("--host")
+    what.add_argument("--print", dest="select", nargs=2, metavar=("VENDOR", "KEY"),
+                      help="print one model selection of the registry")
+    parser.add_argument("--check", action="store_true", help="change nothing, exit 1 on drift")
+    parser.add_argument("--root", help="the home directory to write into (for tests)")
+    parser.add_argument("--source", help="read the registry and launchers here instead of origin/dev")
+    parser.add_argument("--checkout", help="the main checkout the launchers name")
+    args = parser.parse_args(argv)
+    try:
+        return select(args) if args.select else install(args)
+    except (InstallError, locks["RegistryError"], OSError) as error:
+        print(f"pipeline-install: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

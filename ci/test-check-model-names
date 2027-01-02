@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Tests for ci/check-model-names: unit tests on what counts as a model id, and
+test_check_model_names, which runs the real command on a temporary copy of the
+checked files, once clean and once with a stale model name."""
+
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+CHECK = HERE / "check-model-names"
+check = runpy.run_path(str(CHECK))
+RegistryError = check["RegistryError"]
+DocumentError = check["DocumentError"]
+findings = check["findings"]
+
+REGISTRY = '[models.claude]\nfrontier = "opus"\n[models.gpt]\nfrontier = "gpt-6.3-astra"\nreasoning = "medium"\n'
+
+
+class Tree:
+    """A temporary root with a registry and the checked documents."""
+
+    def __init__(self, test, registry=REGISTRY):
+        self.directory = tempfile.TemporaryDirectory()
+        test.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        (self.root / "pipeline" / "jobs").mkdir(parents=True)
+        (self.root / "pipeline" / "registry.toml").write_text(registry)
+        for name in ("AGENTS.md", "docs/pipeline.md", "docs/review.md"):
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text("clean\n")
+        (self.root / "pipeline" / "jobs" / "builder.md").write_text("clean\n")
+
+    def write(self, name, text):
+        (self.root / name).write_text(text)
+
+
+class ModelIds(unittest.TestCase):
+    def test_clean_tree_passes(self):
+        self.assertEqual(findings(ROOT), [])
+
+    def test_stale_gpt_id_is_named_with_file_and_line(self):
+        tree = Tree(self)
+        tree.write("AGENTS.md", "one\nthe frontier is `gpt-6.1-sol`.\n")
+        self.assertEqual(findings(tree.root), [("AGENTS.md", 2, "gpt-6.1-sol")])
+
+    def test_registry_id_passes_and_trailing_period_is_not_part_of_it(self):
+        tree = Tree(self)
+        tree.write("docs/review.md", "Use gpt-6.3-astra.\nor gpt-6.3-astra-x\n")
+        self.assertEqual(findings(tree.root), [("docs/review.md", 2, "gpt-6.3-astra-x")])
+
+    def test_claude_id_must_be_in_registry(self):
+        tree = Tree(self)
+        tree.write("pipeline/jobs/builder.md", "run claude-opus-4-1 here\n")
+        self.assertEqual(findings(tree.root), [("pipeline/jobs/builder.md", 1, "claude-opus-4-1")])
+
+    def test_registry_model_is_taken_from_any_vendor_table(self):
+        registry = REGISTRY.replace('frontier = "opus"', 'frontier = "opus"\nlight = "claude-haiku-5-5"')
+        tree = Tree(self, registry=registry)
+        tree.write("AGENTS.md", "light: claude-haiku-5-5\n")
+        self.assertEqual(findings(tree.root), [])
+
+    def test_claude_id_of_unknown_family_must_be_in_registry(self):
+        tree = Tree(self)
+        tree.write("docs/review.md", "reviewer: claude-instant-1, then claude-mythos-1\n")
+        self.assertEqual(findings(tree.root), [
+            ("docs/review.md", 1, "claude-instant-1"),
+            ("docs/review.md", 1, "claude-mythos-1"),
+        ])
+
+    def test_missing_checked_document_is_an_error_naming_it(self):
+        tree = Tree(self)
+        (tree.root / "docs" / "review.md").unlink()
+        with self.assertRaises(DocumentError) as raised:
+            findings(tree.root)
+        self.assertIn("docs/review.md", str(raised.exception))
+
+    def test_lock_names_and_anchors_are_not_model_ids(self):
+        tree = Tree(self)
+        tree.write("docs/pipeline.md", "lock builder-claude and reviewer-claude, then review-42\n"
+                   "see [Reviewer](../pipeline/jobs/reviewer.md#reviewer-steps)\n"
+                   "anchor claude-at-00-20-and-40-gpt-at-20 and ci/usage-gate\n")
+        self.assertEqual(findings(tree.root), [])
+
+    def test_unreadable_registry_is_an_error(self):
+        tree = Tree(self)
+        (tree.root / "pipeline" / "registry.toml").write_text("[models\n")
+        with self.assertRaises(RegistryError):
+            findings(tree.root)
+
+
+class CheckModelNames(unittest.TestCase):
+    def run_check(self, root):
+        return subprocess.run([str(CHECK), str(root)], capture_output=True, text=True, timeout=60)
+
+    def test_check_model_names(self):
+        """The real command on a copy of the checked files: clean, then a stale name in AGENTS.md."""
+        with tempfile.TemporaryDirectory() as directory:
+            copy = Path(directory)
+            for name in ("AGENTS.md", "docs/pipeline.md", "docs/review.md", "pipeline/registry.toml"):
+                (copy / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(ROOT / name, copy / name)
+            shutil.copytree(ROOT / "pipeline" / "jobs", copy / "pipeline" / "jobs")
+
+            clean = self.run_check(copy)
+            self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+
+            agents = copy / "AGENTS.md"
+            lines = agents.read_text().count("\n")
+            agents.write_text(agents.read_text() + "\nStale model: gpt-6.1-sol\n")
+            stale = self.run_check(copy)
+            self.assertEqual(stale.returncode, 1, stale.stdout + stale.stderr)
+            self.assertIn(f"AGENTS.md:{lines + 2}: model id 'gpt-6.1-sol'", stale.stdout)
+
+    def test_missing_checked_document_fails_and_names_it(self):
+        """The real command on a copy without docs/pipeline.md: exit 1, the file named on stderr."""
+        with tempfile.TemporaryDirectory() as directory:
+            copy = Path(directory)
+            for name in ("AGENTS.md", "docs/pipeline.md", "docs/review.md", "pipeline/registry.toml"):
+                (copy / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(ROOT / name, copy / name)
+            shutil.copytree(ROOT / "pipeline" / "jobs", copy / "pipeline" / "jobs")
+            (copy / "docs" / "pipeline.md").unlink()
+
+            missing = self.run_check(copy)
+            self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+            self.assertIn("docs/pipeline.md", missing.stderr)
+            self.assertEqual(missing.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main()
